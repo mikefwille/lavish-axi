@@ -61,11 +61,63 @@ export function buildSpeechText(words) {
   return (Array.isArray(words) ? words : []).map((word) => (word && word.text ? String(word.text) : "")).join(" ");
 }
 
-// Walk ElevenLabs' character-level alignment and assign a {startTime, endTime} to
-// each word, in order. A word boundary is any whitespace character; each word's
-// start is the start time of its first character and its end is the end time of
-// its last character — exactly the reference player's `consumeAlignment` logic,
-// but as a single pure pass over the full (non-streaming) alignment.
+// Progressive alignment accumulator — the streaming core. ElevenLabs' streaming
+// endpoint delivers the character-level alignment in chunks, and a single word can
+// straddle two chunks (its first characters arrive in one, the rest in the next).
+// This is the reference player's `consumeAlignment` logic (the `alignBuf` /
+// `nextWordIdx` partial-word accumulator) as a pure, stateful factory: feed it each
+// chunk's alignment with `push()`, and it returns the words *completed by that
+// chunk* as `{ index, startTime, endTime }` (index = the word's position in reading
+// order), carrying any partial trailing word across to the next `push()`. Call
+// `flush()` once the stream ends to emit a final word that had no trailing
+// whitespace. Word boundary = any whitespace character; a word's start is its first
+// character's start time and its end is its last character's end time.
+/**
+ * @typedef {{ index: number, startTime: number, endTime: number }} WordAssignment
+ * @returns {{ push: (alignment: (ElevenLabsAlignment | null | undefined)) => WordAssignment[], flush: () => WordAssignment[] }}
+ */
+export function createAlignmentConsumer() {
+  let buffered = false;
+  let start = 0;
+  let lastEnd = 0;
+  let nextIndex = 0;
+
+  function push(alignment) {
+    const chars = (alignment && alignment.characters) || [];
+    const starts = (alignment && alignment.character_start_times_seconds) || [];
+    const ends = (alignment && alignment.character_end_times_seconds) || [];
+    /** @type {WordAssignment[]} */
+    const assignments = [];
+    for (let i = 0; i < chars.length; i++) {
+      const char = chars[i];
+      if (/\s/.test(char)) {
+        if (buffered) {
+          assignments.push({ index: nextIndex++, startTime: start, endTime: lastEnd });
+          buffered = false;
+        }
+      } else {
+        if (!buffered) {
+          buffered = true;
+          start = Number(starts[i]) || 0;
+        }
+        lastEnd = Number(ends[i]) || lastEnd;
+      }
+    }
+    return assignments;
+  }
+
+  function flush() {
+    if (!buffered) return [];
+    buffered = false;
+    return [{ index: nextIndex++, startTime: start, endTime: lastEnd }];
+  }
+
+  return { push, flush };
+}
+
+// Assign a {startTime, endTime} to each word, in order, from a complete alignment.
+// Thin single-shot wrapper over `createAlignmentConsumer` (push the whole alignment,
+// then flush) so the streaming and non-streaming paths share one algorithm.
 //
 // `wordCount` caps the output so a longer-than-expected alignment can never
 // produce more timings than there are word spans to receive them.
@@ -75,38 +127,13 @@ export function buildSpeechText(words) {
  * @returns {WordTiming[]}
  */
 export function mapAlignmentToWordTimings(alignment, wordCount) {
-  const chars = (alignment && alignment.characters) || [];
-  const starts = (alignment && alignment.character_start_times_seconds) || [];
-  const ends = (alignment && alignment.character_end_times_seconds) || [];
   const limit = Number.isFinite(wordCount) ? Math.max(0, Math.floor(wordCount)) : Infinity;
-
+  const consumer = createAlignmentConsumer();
   /** @type {WordTiming[]} */
   const timings = [];
-  let buffered = false;
-  /** @type {number} */
-  let start = 0;
-  /** @type {number} */
-  let lastEnd = 0;
-
-  function flush() {
-    if (!buffered) return;
-    buffered = false;
-    if (timings.length < limit) timings.push({ startTime: start, endTime: lastEnd });
+  for (const assignment of [...consumer.push(alignment), ...consumer.flush()]) {
+    if (timings.length < limit) timings.push({ startTime: assignment.startTime, endTime: assignment.endTime });
   }
-
-  for (let i = 0; i < chars.length; i++) {
-    const char = chars[i];
-    if (/\s/.test(char)) {
-      flush();
-    } else {
-      if (!buffered) {
-        buffered = true;
-        start = Number(starts[i]) || 0;
-      }
-      lastEnd = Number(ends[i]) || lastEnd;
-    }
-  }
-  flush();
   return timings;
 }
 

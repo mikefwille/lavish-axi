@@ -130,23 +130,26 @@ test("artifact iframe allows autoplay so read-aloud audio can start", () => {
   assert.match(html, /<iframe id="artifact"[^>]*\ballow="autoplay"/);
 });
 
-test("chrome performs the ElevenLabs fetch so the key never enters the artifact frame", async () => {
+test("chrome streams from ElevenLabs so the key never enters the artifact frame", async () => {
   const source = await chromeClientSource();
 
-  // The chrome (real origin, holds the key) calls ElevenLabs directly.
+  // The chrome (real origin, holds the key) streams from ElevenLabs directly.
   assert.match(source, /api\.elevenlabs\.io\/v1\/text-to-speech/);
-  assert.match(source, /with-timestamps/);
+  assert.match(source, /\/stream\/with-timestamps/);
   assert.match(source, /"xi-api-key": apiKey/);
-  // Only audio + alignment are posted into the sandboxed frame — never the key.
-  assert.match(source, /action:\s*["']load["']/);
-  assert.match(source, /audioBase64:\s*data\.audio_base64/);
+  // Chunks are forwarded progressively; only audio + alignment cross the boundary.
+  assert.match(source, /action:\s*["']streamChunk["']/);
+  assert.match(source, /audioBase64:\s*chunk\.audio_base64/);
   assert.doesNotMatch(source, /postToFrame\([^)]*apiKey/);
 });
 
-test("chrome client drives read-aloud over postMessage and persists key/voice locally", async () => {
+test("chrome client drives streaming read-aloud over postMessage and persists key/voice locally", async () => {
   const source = await chromeClientSource();
 
   assert.match(source, /type:\s*["']lavish:read["'],\s*action:\s*["']prepare["']/);
+  assert.match(source, /action:\s*["']streamBegin["']/);
+  assert.match(source, /action:\s*["']streamEnd["']/);
+  assert.match(source, /action:\s*["']streamError["']/);
   assert.match(source, /type:\s*["']lavish:read["'],\s*action:\s*["']pause["']/);
   assert.match(source, /lavish:readReady/);
   assert.match(source, /lavish:readState/);
@@ -154,18 +157,21 @@ test("chrome client drives read-aloud over postMessage and persists key/voice lo
   assert.match(source, /lavish-axi:read:voice/);
 });
 
-test("artifact SDK ships the read-aloud engine and its shared helpers as same-scope consts", () => {
+test("artifact SDK streams gaplessly via MediaSource and keeps the key out of the frame", () => {
   const js = createSdkJs("abc");
 
-  for (const name of ["splitTextRuns", "buildSpeechText", "mapAlignmentToWordTimings", "findActiveWordIndex"]) {
+  for (const name of ["splitTextRuns", "buildSpeechText", "createAlignmentConsumer", "findActiveWordIndex"]) {
     assert.match(js, new RegExp(`const ${name}=`));
   }
-  assert.match(js, /const readAloudHelpers=\{[^}]*mapAlignmentToWordTimings[^}]*\}/);
-  // The SDK tokenizes and drives in-place spans, but the key + ElevenLabs fetch
-  // live entirely in the chrome, so the SDK must not reference the key/endpoint.
+  assert.match(js, /const readAloudHelpers=\{[^}]*createAlignmentConsumer[^}]*\}/);
+  // Gapless playback uses MediaSource; highlighting is progressive from the stream.
+  assert.match(js, /new MediaSource\(\)/);
+  assert.match(js, /addSourceBuffer\(["']audio\/mpeg["']\)/);
+  assert.match(js, /streamChunkReading/);
   assert.match(js, /lavish-read-word/);
   assert.match(js, /lavish:readState/);
   assert.match(js, /lavish:readReady/);
+  // The key + ElevenLabs fetch live entirely in the chrome.
   assert.doesNotMatch(js, /xi-api-key/);
   assert.doesNotMatch(js, /api\.elevenlabs\.io/);
 });

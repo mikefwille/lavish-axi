@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildSpeechText, findActiveWordIndex, mapAlignmentToWordTimings, splitTextRuns } from "../src/read-aloud.js";
+import {
+  buildSpeechText,
+  createAlignmentConsumer,
+  findActiveWordIndex,
+  mapAlignmentToWordTimings,
+  splitTextRuns,
+} from "../src/read-aloud.js";
 
 // --- splitTextRuns -----------------------------------------------------------
 
@@ -87,6 +93,69 @@ test("mapAlignmentToWordTimings tolerates empty or missing alignment", () => {
   assert.deepEqual(mapAlignmentToWordTimings({ characters: [] }, 5), []);
 });
 
+// --- createAlignmentConsumer (streaming) -------------------------------------
+
+test("createAlignmentConsumer emits words completed by each pushed chunk", () => {
+  const consumer = createAlignmentConsumer();
+  // "Hi bye" split so the space that closes "Hi" is in chunk 1.
+  const chunk1 = {
+    characters: ["H", "i", " "],
+    character_start_times_seconds: [0, 1, 2],
+    character_end_times_seconds: [1, 2, 3],
+  };
+  const chunk2 = {
+    characters: ["b", "y", "e"],
+    character_start_times_seconds: [3, 4, 5],
+    character_end_times_seconds: [4, 5, 6],
+  };
+  assert.deepEqual(consumer.push(chunk1), [{ index: 0, startTime: 0, endTime: 2 }]);
+  assert.deepEqual(consumer.push(chunk2), []); // "bye" not yet closed by whitespace
+  assert.deepEqual(consumer.flush(), [{ index: 1, startTime: 3, endTime: 6 }]);
+});
+
+test("createAlignmentConsumer carries a partial word across a mid-word chunk boundary", () => {
+  const consumer = createAlignmentConsumer();
+  // "rested" split as "res" | "ted " — start comes from chunk 1, end from chunk 2.
+  const chunk1 = {
+    characters: ["r", "e", "s"],
+    character_start_times_seconds: [10, 11, 12],
+    character_end_times_seconds: [11, 12, 13],
+  };
+  const chunk2 = {
+    characters: ["t", "e", "d", " "],
+    character_start_times_seconds: [13, 14, 15, 16],
+    character_end_times_seconds: [14, 15, 16, 17],
+  };
+  assert.deepEqual(consumer.push(chunk1), []);
+  assert.deepEqual(consumer.push(chunk2), [{ index: 0, startTime: 10, endTime: 16 }]);
+});
+
+test("streaming any chunk split yields the same word timings as one-shot mapping", () => {
+  const speech = "Reader Test The quick brown fox jumps. Then it rested under a tree.";
+  const full = fakeAlignment(speech);
+  const oneShot = mapAlignmentToWordTimings(full, 13);
+
+  // Split the character stream at several arbitrary boundaries (including mid-word).
+  for (const cut of [1, 5, 12, 20, 33, 50]) {
+    const consumer = createAlignmentConsumer();
+    const streamed = [
+      ...consumer.push(sliceAlignment(full, 0, cut)),
+      ...consumer.push(sliceAlignment(full, cut, full.characters.length)),
+      ...consumer.flush(),
+    ].map((a) => ({ startTime: a.startTime, endTime: a.endTime }));
+    assert.deepEqual(streamed, oneShot, `split at ${cut} should match one-shot`);
+  }
+});
+
+test("createAlignmentConsumer assigns strictly increasing reading-order indices", () => {
+  const consumer = createAlignmentConsumer();
+  const all = [...consumer.push(fakeAlignment("one two three")), ...consumer.flush()];
+  assert.deepEqual(
+    all.map((a) => a.index),
+    [0, 1, 2],
+  );
+});
+
 // --- findActiveWordIndex -----------------------------------------------------
 
 const timedWords = [
@@ -136,5 +205,19 @@ function fakeAlignment(text) {
     characters,
     character_start_times_seconds: characters.map((_, i) => i),
     character_end_times_seconds: characters.map((_, i) => i + 1),
+  };
+}
+
+// Slice an alignment into [from, to) — simulates one streamed chunk of the whole.
+/**
+ * @param {ReturnType<typeof fakeAlignment>} alignment
+ * @param {number} from
+ * @param {number} to
+ */
+function sliceAlignment(alignment, from, to) {
+  return {
+    characters: alignment.characters.slice(from, to),
+    character_start_times_seconds: alignment.character_start_times_seconds.slice(from, to),
+    character_end_times_seconds: alignment.character_end_times_seconds.slice(from, to),
   };
 }

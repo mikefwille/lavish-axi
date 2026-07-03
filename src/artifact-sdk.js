@@ -1,4 +1,4 @@
-/* global CSS, Element, MutationObserver, NodeFilter, ResizeObserver, document, getComputedStyle, parent, window */
+/* global CSS, Element, MediaSource, MutationObserver, NodeFilter, ResizeObserver, document, getComputedStyle, parent, window */
 
 import * as mermaidHelpers from "./mermaid-node.js";
 import * as readAloudHelpers from "./read-aloud.js";
@@ -199,7 +199,7 @@ export function createArtifactSdk(
   readAloud = readAloudHelpers,
 ) {
   const { isMermaidSvg, mermaidNodeFrom, mermaidNodeElement } = mermaid;
-  const { splitTextRuns, buildSpeechText, mapAlignmentToWordTimings, findActiveWordIndex } = readAloud;
+  const { splitTextRuns, buildSpeechText, createAlignmentConsumer, findActiveWordIndex } = readAloud;
   let annotationMode = true;
   let hovered = null;
   let selected = null;
@@ -1051,18 +1051,23 @@ export function createArtifactSdk(
 
   // ---------------------------------------------------------------------------
   // Read-aloud engine: word-synced, in-place highlighting driven by ElevenLabs
-  // character-level alignment. Split across the frame boundary for security: the
-  // ElevenLabs API key stays in the chrome (a real origin with localStorage) and
-  // the chrome performs the fetch, so the key NEVER enters this sandboxed artifact
-  // frame — artifact-authored JS could otherwise listen for the postMessage and
-  // exfiltrate it. This half owns only what genuinely needs the article DOM, which
-  // the chrome cannot reach: it tokenizes the rendered text into per-word spans,
-  // reports the plain reading-order text back to the chrome to synthesize, then
-  // plays the returned audio and advances the highlight from the returned
-  // alignment. DOM tokenization is non-destructive and runtime-only — words are
-  // wrapped in inline spans in the live iframe only, never in the saved artifact or
-  // the export (which strips the SDK), exactly like the Mermaid/layout
-  // enhancements. The DOM-free tokenization and alignment→timing math live in the
+  // character-level alignment, played back progressively (gapless) so audio starts
+  // on the first streamed chunk instead of waiting for the whole clip.
+  //
+  // Split across the frame boundary for security: the ElevenLabs API key stays in
+  // the chrome (a real origin with localStorage) and the chrome performs the
+  // streaming fetch, so the key NEVER enters this sandboxed artifact frame —
+  // artifact-authored JS could otherwise listen for the postMessage and exfiltrate
+  // it. This half owns only what genuinely needs the article DOM, which the chrome
+  // cannot reach: it tokenizes the rendered text into per-word spans and reports the
+  // plain reading-order text back to the chrome to synthesize, then, as the chrome
+  // forwards each { audioBase64, alignment } chunk, it appends the audio to a
+  // MediaSource for gapless playback and assigns per-word timing from the alignment
+  // stream (via a progressive `createAlignmentConsumer`), advancing the highlight as
+  // words become timed. DOM tokenization is non-destructive and runtime-only — words
+  // are wrapped in inline spans in the live iframe only, never in the saved artifact
+  // or the export (which strips the SDK), exactly like the Mermaid/layout
+  // enhancements. The DOM-free tokenization and streaming alignment math live in the
   // injected `readAloud` helpers so they can be unit tested without a browser.
   // ---------------------------------------------------------------------------
 
@@ -1076,6 +1081,23 @@ export function createArtifactSdk(
   let readState = "idle";
   let readLastActive = -1;
   let readUserScrolledAt = 0;
+
+  // Streaming playback state (MediaSource Extensions).
+  /** @type {MediaSource | null} */
+  let readMediaSource = null;
+  /** @type {SourceBuffer | null} */
+  let readSourceBuffer = null;
+  /** @type {Uint8Array[]} */
+  let readBufferQueue = [];
+  let readAppendInProgress = false;
+  let readStreaming = false;
+  let readPlaybackStarted = false;
+  let readStreamEnded = false;
+  /** @type {ReturnType<typeof createAlignmentConsumer> | null} */
+  let readAlignmentConsumer = null;
+  // Bumped on every stop/new stream so late async callbacks from a superseded
+  // stream (sourceopen, append drains) can detect they are stale and bail.
+  let readStreamToken = 0;
 
   function postReadState(state, extra) {
     readState = state;
@@ -1108,7 +1130,9 @@ export function createArtifactSdk(
     audio.addEventListener("seeked", syncReadHighlight);
     audio.addEventListener("play", () => postReadState("playing"));
     audio.addEventListener("pause", () => {
-      if (readState !== "ended" && readState !== "idle") postReadState("paused");
+      // Only a genuine pause during playback is a "paused" state; ignore the pause
+      // events that fire while tearing down a stream or before playback starts.
+      if (readState === "playing") postReadState("paused");
     });
     audio.addEventListener("ended", () => {
       clearReadHighlight();
@@ -1169,11 +1193,20 @@ export function createArtifactSdk(
     }
   }
 
-  function applyReadTimings(timings) {
-    for (let i = 0; i < readWords.length; i++) {
-      const timing = timings[i];
-      readWords[i].startTime = timing ? timing.startTime : null;
-      readWords[i].endTime = timing ? timing.endTime : null;
+  // Assign timing to a single word as the alignment stream completes it. Timed
+  // words form a contiguous prefix (the consumer emits indices in reading order),
+  // which is exactly what findActiveWordIndex expects.
+  function assignReadWordTiming(assignment) {
+    const word = readWords[assignment.index];
+    if (!word) return;
+    word.startTime = assignment.startTime;
+    word.endTime = assignment.endTime;
+  }
+
+  function clearReadWordTimings() {
+    for (const word of readWords) {
+      word.startTime = null;
+      word.endTime = null;
     }
   }
 
@@ -1214,11 +1247,11 @@ export function createArtifactSdk(
     readLastActive = idx;
   }
 
-  function base64ToBlob(base64, type) {
+  function base64ToBytes(base64) {
     const binary = atob(base64 || "");
     const bytes = new Uint8Array(binary.length);
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return new Blob([bytes], { type });
+    return bytes;
   }
 
   function revokeReadAudioSrc() {
@@ -1242,16 +1275,142 @@ export function createArtifactSdk(
     parent.postMessage({ type: "lavish:readReady", speechText: speech, wordCount: readWords.length }, "*");
   }
 
-  // Chrome fetched the audio + alignment (the key stayed in the chrome) and sent
-  // them down. Map the alignment onto the word spans, load the audio, and play.
-  function loadReadAudio(audioBase64, alignment) {
-    const audio = ensureReadAudio();
-    applyReadTimings(mapAlignmentToWordTimings(alignment, readWords.length));
+  // --- Progressive (gapless) streaming playback via MediaSource ---------------
+  // The chrome streams from ElevenLabs (with the key) and forwards { audioBase64,
+  // alignment } chunks. We append audio to a MediaSource so playback can start on
+  // the first chunk, and feed the alignment through the progressive consumer so a
+  // word lights up as soon as its timing arrives.
+
+  function readMseSupported() {
+    return typeof MediaSource !== "undefined" && MediaSource.isTypeSupported?.("audio/mpeg");
+  }
+
+  // Serialize appendBuffer calls (a SourceBuffer rejects overlapping appends).
+  function pumpReadBuffer() {
+    if (readAppendInProgress || !readSourceBuffer || !readBufferQueue.length) return;
+    if (readSourceBuffer.updating) return;
+    const next = readBufferQueue.shift();
+    readAppendInProgress = true;
+    try {
+      readSourceBuffer.appendBuffer(/** @type {BufferSource} */ (next));
+    } catch {
+      // A full/closed buffer throws synchronously; drop the chunk and keep going.
+      readAppendInProgress = false;
+    }
+  }
+
+  function teardownReadStream() {
+    readStreamToken++;
+    readStreaming = false;
+    readPlaybackStarted = false;
+    readStreamEnded = false;
+    readAlignmentConsumer = null;
+    readBufferQueue = [];
+    readAppendInProgress = false;
+    try {
+      if (readMediaSource && readMediaSource.readyState === "open") readMediaSource.endOfStream();
+    } catch {
+      // endOfStream can throw if the source is already closing; ignore.
+    }
+    readMediaSource = null;
+    readSourceBuffer = null;
     revokeReadAudioSrc();
-    audio.src = URL.createObjectURL(base64ToBlob(audioBase64, "audio/mpeg"));
-    readLastActive = -1;
+    if (readAudio) readAudio.removeAttribute("src");
+  }
+
+  // Begin a fresh stream: reset word timings + highlight and wire up a MediaSource
+  // the chunks will feed. Playback starts once the first audio chunk lands.
+  function streamBeginReading() {
+    const audio = ensureReadAudio();
+    teardownReadStream();
     clearReadHighlight();
-    audio.play().catch((err) => postReadState("error", { error: readErrorMessage(err) }));
+    clearReadWordTimings();
+    readLastActive = -1;
+
+    if (!readMseSupported()) {
+      postReadState("error", { error: "This browser can't stream audio (MediaSource mp3 unsupported)." });
+      return;
+    }
+
+    const token = ++readStreamToken;
+    readStreaming = true;
+    readStreamEnded = false;
+    readPlaybackStarted = false;
+    readAlignmentConsumer = createAlignmentConsumer();
+
+    const mediaSource = new MediaSource();
+    readMediaSource = mediaSource;
+    revokeReadAudioSrc();
+    audio.src = URL.createObjectURL(mediaSource);
+    mediaSource.addEventListener(
+      "sourceopen",
+      () => {
+        if (token !== readStreamToken || readMediaSource !== mediaSource) return;
+        try {
+          readSourceBuffer = mediaSource.addSourceBuffer("audio/mpeg");
+        } catch (err) {
+          postReadState("error", { error: readErrorMessage(err) });
+          return;
+        }
+        readSourceBuffer.addEventListener("updateend", () => {
+          readAppendInProgress = false;
+          pumpReadBuffer();
+          maybeEndReadStream();
+        });
+        pumpReadBuffer();
+      },
+      { once: true },
+    );
+    postReadState("loading");
+  }
+
+  function streamChunkReading(audioBase64, alignment) {
+    if (!readStreaming) return;
+
+    if (audioBase64) {
+      readBufferQueue.push(base64ToBytes(audioBase64));
+      pumpReadBuffer();
+      if (!readPlaybackStarted && readAudio) {
+        readPlaybackStarted = true;
+        // Let the first append land, then play. Autoplay is best-effort.
+        window.setTimeout(() => {
+          if (readStreaming && readAudio) {
+            readAudio.play().catch((err) => postReadState("error", { error: readErrorMessage(err) }));
+          }
+        }, 50);
+      }
+    }
+
+    if (alignment && readAlignmentConsumer) {
+      for (const assignment of readAlignmentConsumer.push(alignment)) assignReadWordTiming(assignment);
+    }
+  }
+
+  function streamEndReading() {
+    if (!readStreaming) return;
+    readStreamEnded = true;
+    if (readAlignmentConsumer) {
+      for (const assignment of readAlignmentConsumer.flush()) assignReadWordTiming(assignment);
+    }
+    maybeEndReadStream();
+  }
+
+  // Once the chrome has signalled end-of-stream and every queued chunk has been
+  // appended, close the MediaSource so the audio gets a finite duration.
+  function maybeEndReadStream() {
+    if (!readStreamEnded || readAppendInProgress || readBufferQueue.length) return;
+    if (readSourceBuffer && readSourceBuffer.updating) return;
+    try {
+      if (readMediaSource && readMediaSource.readyState === "open") readMediaSource.endOfStream();
+    } catch {
+      // Already closing; ignore.
+    }
+  }
+
+  function streamErrorReading(message) {
+    teardownReadStream();
+    clearReadHighlight();
+    postReadState("error", { error: String(message || "Read-aloud streaming failed.") });
   }
 
   function playReadAudio() {
@@ -1281,6 +1440,7 @@ export function createArtifactSdk(
         // Some browsers reject currentTime before metadata loads; ignore.
       }
     }
+    teardownReadStream();
     clearReadHighlight();
     postReadState("idle");
   }
@@ -1310,9 +1470,12 @@ export function createArtifactSdk(
     }
     if (msg.type === "lavish:read") {
       // The key never appears in any of these messages — the chrome does the
-      // ElevenLabs fetch and only ships audio + alignment down via "load".
+      // streaming ElevenLabs fetch and only ships audio + alignment chunks down.
       if (msg.action === "prepare") prepareReading();
-      else if (msg.action === "load") loadReadAudio(String(msg.audioBase64 || ""), msg.alignment);
+      else if (msg.action === "streamBegin") streamBeginReading();
+      else if (msg.action === "streamChunk") streamChunkReading(String(msg.audioBase64 || ""), msg.alignment);
+      else if (msg.action === "streamEnd") streamEndReading();
+      else if (msg.action === "streamError") streamErrorReading(msg.error);
       else if (msg.action === "play") playReadAudio();
       else if (msg.action === "pause") pauseReading();
       else if (msg.action === "stop") stopReading();

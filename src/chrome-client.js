@@ -73,6 +73,9 @@ let readPendingPlay = false;
 // Identity (voice + article text) of the audio the SDK currently holds, so an
 // unchanged replay resumes instead of re-hitting ElevenLabs.
 let readLoadedSignature = "";
+// True while a streaming fetch is in flight, so a mid-stream pause can resume the
+// already-buffered audio instead of kicking off (and re-charging) a new stream.
+let readStreamActive = false;
 /** @type {AbortController | null} */
 let readFetchAbort = null;
 
@@ -527,6 +530,7 @@ function markSessionEnded() {
   postToFrame({ type: "lavish:read", action: "stop" });
   if (readFetchAbort) readFetchAbort.abort();
   readPendingPlay = false;
+  readStreamActive = false;
   readLoadedSignature = "";
   if (readToggle) readToggle.disabled = true;
   if (readSettingsButton) readSettingsButton.disabled = true;
@@ -781,6 +785,13 @@ function toggleRead() {
   }
   if (readState === "loading") return;
 
+  // Resume a paused clip (fully loaded, or still streaming) without re-fetching —
+  // so pausing and resuming never re-hits (or re-charges) ElevenLabs.
+  if (readState === "paused" && (readStreamActive || readLoadedSignature)) {
+    postToFrame({ type: "lavish:read", action: "play" });
+    return;
+  }
+
   if (!getReadApiKey()) {
     closeMenus();
     setMenuOpen(readSettingsButton, readMenu, true);
@@ -801,8 +812,9 @@ function readSignatureFor(speechText) {
 }
 
 // The SDK reported the article's reading-order text. If it matches audio the SDK
-// already holds, resume; otherwise fetch fresh audio from ElevenLabs (with the
-// key, which never leaves the chrome) and hand only audio + alignment back down.
+// already holds, resume; otherwise stream fresh audio from ElevenLabs (with the
+// key, which never leaves the chrome) and forward only audio + alignment chunks
+// down as they arrive, so playback starts on the first chunk.
 async function onReadReady(speechText, wordCount) {
   if (!readPendingPlay) return;
   readPendingPlay = false;
@@ -826,17 +838,20 @@ async function onReadReady(speechText, wordCount) {
   if (readFetchAbort) readFetchAbort.abort();
   const controller = new AbortController();
   readFetchAbort = controller;
+  readLoadedSignature = "";
+  readStreamActive = true;
   updateReadUi("loading");
+  postToFrame({ type: "lavish:read", action: "streamBegin" });
 
   try {
     const response = await fetch(
       "https://api.elevenlabs.io/v1/text-to-speech/" +
         encodeURIComponent(getReadVoiceId()) +
-        "/with-timestamps?output_format=" +
+        "/stream/with-timestamps?output_format=" +
         readOutputFormat,
       {
         method: "POST",
-        headers: { "xi-api-key": apiKey, "content-type": "application/json" },
+        headers: { "xi-api-key": apiKey, "content-type": "application/json", accept: "text/event-stream" },
         body: JSON.stringify({ text: speechText, model_id: readTtsModel }),
         signal: controller.signal,
       },
@@ -851,20 +866,71 @@ async function onReadReady(speechText, wordCount) {
       }
       throw new Error(String(detail));
     }
-    const data = await response.json();
-    if (controller.signal.aborted) return;
-    readLoadedSignature = signature;
-    // Only audio + alignment cross into the artifact frame — never the key.
-    postToFrame({
-      type: "lavish:read",
-      action: "load",
-      audioBase64: data.audio_base64,
-      alignment: data.alignment || data.normalized_alignment,
+    await readElevenLabsStream(response, controller.signal, (chunk) => {
+      if (controller.signal.aborted) return;
+      // Only audio + alignment cross into the artifact frame — never the key.
+      postToFrame({
+        type: "lavish:read",
+        action: "streamChunk",
+        audioBase64: chunk.audio_base64,
+        alignment: chunk.alignment || chunk.normalized_alignment,
+      });
     });
+    if (controller.signal.aborted) return;
+    postToFrame({ type: "lavish:read", action: "streamEnd" });
+    readLoadedSignature = signature;
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") return;
     readLoadedSignature = "";
-    updateReadUi("error", error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    postToFrame({ type: "lavish:read", action: "streamError", error: message });
+    updateReadUi("error", message);
+  } finally {
+    if (readFetchAbort === controller) readFetchAbort = null;
+    readStreamActive = false;
+  }
+}
+
+// Parse ElevenLabs' streamed SSE/NDJSON response, invoking onChunk for each
+// decoded JSON object ({ audio_base64, alignment }). Mirrors the reference
+// player's tolerant line parser: strips an optional "data:" prefix, ignores
+// "[DONE]", and stitches partial-JSON lines across reads.
+async function readElevenLabsStream(response, signal, onChunk) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const handleLine = (raw) => {
+    let line = raw.trim();
+    if (!line) return;
+    if (line.startsWith("data:")) line = line.slice(5).trim();
+    if (!line || line === "[DONE]") return;
+    onChunk(JSON.parse(line));
+  };
+
+  while (true) {
+    if (signal.aborted) return;
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newlineIndex;
+    while ((newlineIndex = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newlineIndex);
+      buffer = buffer.slice(newlineIndex + 1);
+      try {
+        handleLine(line);
+      } catch {
+        // Partial JSON split across reads: stash it back and wait for more bytes.
+        buffer = line + "\n" + buffer;
+        break;
+      }
+    }
+  }
+  if (buffer.trim()) {
+    try {
+      handleLine(buffer);
+    } catch {
+      // A trailing unparseable fragment is ignored, matching the reference player.
+    }
   }
 }
 
@@ -987,8 +1053,11 @@ frame.addEventListener("load", () => {
   postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
   // Replay the pre-reload scroll position so hot reloads don't jump the artifact to the top.
   postToFrame({ type: "lavish:restoreScroll", x: lastScroll.x, y: lastScroll.y });
-  // A reloaded iframe is a fresh SDK with no audio loaded, so drop any cached
-  // read-aloud audio identity; the next play re-tokenizes and re-fetches.
+  // A reloaded iframe is a fresh SDK with no audio loaded, so abort any in-flight
+  // stream (its chunks would post into the dead frame) and drop the cached audio
+  // identity; the next play re-tokenizes and re-streams.
+  if (readFetchAbort) readFetchAbort.abort();
+  readStreamActive = false;
   readLoadedSignature = "";
   readPendingPlay = false;
   if (readState !== "idle" && !ended) {
