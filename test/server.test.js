@@ -130,11 +130,25 @@ test("artifact iframe allows autoplay so read-aloud audio can start", () => {
   assert.match(html, /<iframe id="artifact"[^>]*\ballow="autoplay"/);
 });
 
+test("chrome performs the ElevenLabs fetch so the key never enters the artifact frame", async () => {
+  const source = await chromeClientSource();
+
+  // The chrome (real origin, holds the key) calls ElevenLabs directly.
+  assert.match(source, /api\.elevenlabs\.io\/v1\/text-to-speech/);
+  assert.match(source, /with-timestamps/);
+  assert.match(source, /"xi-api-key": apiKey/);
+  // Only audio + alignment are posted into the sandboxed frame — never the key.
+  assert.match(source, /action:\s*["']load["']/);
+  assert.match(source, /audioBase64:\s*data\.audio_base64/);
+  assert.doesNotMatch(source, /postToFrame\([^)]*apiKey/);
+});
+
 test("chrome client drives read-aloud over postMessage and persists key/voice locally", async () => {
   const source = await chromeClientSource();
 
-  assert.match(source, /type:\s*["']lavish:read["'],\s*action:\s*["']play["']/);
+  assert.match(source, /type:\s*["']lavish:read["'],\s*action:\s*["']prepare["']/);
   assert.match(source, /type:\s*["']lavish:read["'],\s*action:\s*["']pause["']/);
+  assert.match(source, /lavish:readReady/);
   assert.match(source, /lavish:readState/);
   assert.match(source, /lavish-axi:read:apiKey/);
   assert.match(source, /lavish-axi:read:voice/);
@@ -147,10 +161,13 @@ test("artifact SDK ships the read-aloud engine and its shared helpers as same-sc
     assert.match(js, new RegExp(`const ${name}=`));
   }
   assert.match(js, /const readAloudHelpers=\{[^}]*mapAlignmentToWordTimings[^}]*\}/);
-  // The engine reaches ElevenLabs' character-aligned endpoint and drives in-place spans.
-  assert.match(js, /with-timestamps/);
+  // The SDK tokenizes and drives in-place spans, but the key + ElevenLabs fetch
+  // live entirely in the chrome, so the SDK must not reference the key/endpoint.
   assert.match(js, /lavish-read-word/);
   assert.match(js, /lavish:readState/);
+  assert.match(js, /lavish:readReady/);
+  assert.doesNotMatch(js, /xi-api-key/);
+  assert.doesNotMatch(js, /api\.elevenlabs\.io/);
 });
 
 test("read-aloud word wrapping is runtime-only and never persisted to the artifact", async () => {

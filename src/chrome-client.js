@@ -64,7 +64,17 @@ const artifactSrc = frame.dataset.artifactSrc || frame.getAttribute?.("data-arti
 
 const readApiKeyStorageKey = "lavish-axi:read:apiKey";
 const readVoiceStorageKey = "lavish-axi:read:voice";
+const readTtsModel = "eleven_multilingual_v2";
+const readOutputFormat = "mp3_44100_128";
 let readState = "idle";
+// True while the user is waiting on a play they just requested; consumed when the
+// SDK reports the article's reading-order text back via lavish:readReady.
+let readPendingPlay = false;
+// Identity (voice + article text) of the audio the SDK currently holds, so an
+// unchanged replay resumes instead of re-hitting ElevenLabs.
+let readLoadedSignature = "";
+/** @type {AbortController | null} */
+let readFetchAbort = null;
 
 const queued = loadQueuedPrompts();
 let annotation = true;
@@ -515,6 +525,9 @@ function markSessionEnded() {
   revealLayoutGate();
   postToFrame({ type: "lavish:setAnnotationMode", enabled: false });
   postToFrame({ type: "lavish:read", action: "stop" });
+  if (readFetchAbort) readFetchAbort.abort();
+  readPendingPlay = false;
+  readLoadedSignature = "";
   if (readToggle) readToggle.disabled = true;
   if (readSettingsButton) readSettingsButton.disabled = true;
   readState = "idle";
@@ -697,10 +710,17 @@ async function reloadAfterServerRestart() {
 }
 
 // --- Read aloud --------------------------------------------------------------
-// The chrome owns the play/pause control plus the API key and voice (it can use
-// localStorage; the sandboxed artifact iframe has an opaque origin and cannot).
-// The reading engine itself lives in the injected SDK inside the iframe; we drive
-// it over postMessage and reflect its reported state back onto the button.
+// The chrome owns the play/pause control, the ElevenLabs API key, and the voice
+// (it can use localStorage; the sandboxed artifact iframe has an opaque origin and
+// cannot). Crucially, the CHROME performs the ElevenLabs fetch so the key never
+// enters the artifact frame — artifact-authored JS could otherwise listen for the
+// postMessage and exfiltrate it. The SDK inside the iframe only tokenizes the
+// article, reports its reading-order text back to us, and plays the audio +
+// highlights the words from the alignment we send down. Play flow:
+//   chrome: prepare ─▶ SDK tokenizes ─▶ readReady{speechText}
+//   chrome: fetch ElevenLabs with the key ─▶ load{audioBase64, alignment} ─▶ SDK plays
+// A replay of unchanged text/voice resumes the SDK's existing audio instead of
+// re-fetching.
 
 function readLocalStorage(storageKey) {
   try {
@@ -761,16 +781,91 @@ function toggleRead() {
   }
   if (readState === "loading") return;
 
-  const apiKey = getReadApiKey();
-  if (!apiKey) {
+  if (!getReadApiKey()) {
     closeMenus();
     setMenuOpen(readSettingsButton, readMenu, true);
     setReadStatus("Add your ElevenLabs API key to start.", "error");
     readApiKey?.focus();
     return;
   }
-  setReadStatus("");
-  postToFrame({ type: "lavish:read", action: "play", apiKey, voiceId: getReadVoiceId() });
+
+  // Ask the SDK to tokenize and report the article text; we decide resume vs
+  // fetch once it answers with lavish:readReady. The key stays here.
+  readPendingPlay = true;
+  updateReadUi("loading");
+  postToFrame({ type: "lavish:read", action: "prepare" });
+}
+
+function readSignatureFor(speechText) {
+  return JSON.stringify([getReadVoiceId(), speechText]);
+}
+
+// The SDK reported the article's reading-order text. If it matches audio the SDK
+// already holds, resume; otherwise fetch fresh audio from ElevenLabs (with the
+// key, which never leaves the chrome) and hand only audio + alignment back down.
+async function onReadReady(speechText, wordCount) {
+  if (!readPendingPlay) return;
+  readPendingPlay = false;
+
+  const signature = readSignatureFor(speechText);
+  if (signature === readLoadedSignature) {
+    postToFrame({ type: "lavish:read", action: "play" });
+    return;
+  }
+
+  const apiKey = getReadApiKey();
+  if (!apiKey) {
+    updateReadUi("error", "Add your ElevenLabs API key to start.");
+    return;
+  }
+  if (!speechText || !speechText.trim() || !wordCount) {
+    updateReadUi("error", "No readable text found in this artifact.");
+    return;
+  }
+
+  if (readFetchAbort) readFetchAbort.abort();
+  const controller = new AbortController();
+  readFetchAbort = controller;
+  updateReadUi("loading");
+
+  try {
+    const response = await fetch(
+      "https://api.elevenlabs.io/v1/text-to-speech/" +
+        encodeURIComponent(getReadVoiceId()) +
+        "/with-timestamps?output_format=" +
+        readOutputFormat,
+      {
+        method: "POST",
+        headers: { "xi-api-key": apiKey, "content-type": "application/json" },
+        body: JSON.stringify({ text: speechText, model_id: readTtsModel }),
+        signal: controller.signal,
+      },
+    );
+    if (!response.ok) {
+      let detail = "HTTP " + response.status;
+      try {
+        const errorBody = await response.json();
+        detail = errorBody?.detail?.message || errorBody?.detail || errorBody?.message || detail;
+      } catch {
+        // Keep the HTTP status fallback if the error body is not JSON.
+      }
+      throw new Error(String(detail));
+    }
+    const data = await response.json();
+    if (controller.signal.aborted) return;
+    readLoadedSignature = signature;
+    // Only audio + alignment cross into the artifact frame — never the key.
+    postToFrame({
+      type: "lavish:read",
+      action: "load",
+      audioBase64: data.audio_base64,
+      alignment: data.alignment || data.normalized_alignment,
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "AbortError") return;
+    readLoadedSignature = "";
+    updateReadUi("error", error instanceof Error ? error.message : String(error));
+  }
 }
 
 function initReadControls() {
@@ -806,6 +901,9 @@ window.addEventListener("message", (event) => {
   const msg = event.data || {};
   if (msg.type === "lavish:queuePrompt") {
     enqueuePrompt(msg.prompt);
+  }
+  if (msg.type === "lavish:readReady") {
+    onReadReady(String(msg.speechText || ""), Number(msg.wordCount) || 0);
   }
   if (msg.type === "lavish:readState") {
     readState = String(msg.state || "idle");
@@ -889,6 +987,14 @@ frame.addEventListener("load", () => {
   postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
   // Replay the pre-reload scroll position so hot reloads don't jump the artifact to the top.
   postToFrame({ type: "lavish:restoreScroll", x: lastScroll.x, y: lastScroll.y });
+  // A reloaded iframe is a fresh SDK with no audio loaded, so drop any cached
+  // read-aloud audio identity; the next play re-tokenizes and re-fetches.
+  readLoadedSignature = "";
+  readPendingPlay = false;
+  if (readState !== "idle" && !ended) {
+    readState = "idle";
+    updateReadUi("idle");
+  }
 });
 
 initializeLayoutGate();

@@ -235,7 +235,9 @@ export function createArtifactSdk(
 
       const parent = node.parentElement;
       if (parent) {
-        const same = [...parent.children].filter((x) => x.tagName === node.tagName);
+        // Exclude runtime-only read-aloud word spans so the index matches the
+        // on-disk (non-tokenized) artifact even after read-aloud has run.
+        const same = [...parent.children].filter((x) => x.tagName === node.tagName && !isReadWord(x));
         if (same.length > 1) part += ":nth-of-type(" + (same.indexOf(node) + 1) + ")";
       }
       parts.unshift(part);
@@ -487,6 +489,15 @@ export function createArtifactSdk(
     return !!(el && el.closest && el.closest("[data-lavish-action]"));
   }
 
+  // Read-aloud wraps each article word in a runtime-only `.lavish-read-word` span.
+  // Those spans are an implementation detail: they must not appear as their own
+  // lines in DOM snapshots, and they must not shift `:nth-of-type()` counts for
+  // author elements in generated selectors (which are matched against the
+  // non-tokenized on-disk artifact).
+  function isReadWord(el) {
+    return !!(el && el.classList && el.classList.contains("lavish-read-word"));
+  }
+
   // Native interactive controls (radios, checkboxes, inputs, selects, buttons,
   // labels, disclosure summaries, editable regions) should toggle/focus/type
   // natively instead of triggering annotation, just like elements marked with
@@ -576,6 +587,9 @@ export function createArtifactSdk(
 
     function walk(el, depth) {
       if (!(el instanceof Element) || depth > 6 || isLavishUi(el)) return;
+      // Skip runtime-only read-aloud word spans; the parent block already carries
+      // their text, so emitting one line per word would balloon the snapshot.
+      if (isReadWord(el)) return;
 
       const c = context(el);
       const name = c.text ? ' "' + c.text.slice(0, 80).replace(/"/g, "'") + '"' : "";
@@ -1036,19 +1050,21 @@ export function createArtifactSdk(
   }
 
   // ---------------------------------------------------------------------------
-  // Read-aloud engine: ElevenLabs character-aligned TTS with word-synced, in-place
-  // highlighting. Lives in the SDK because the chrome (a separate, sandboxed
-  // origin) cannot touch the article DOM; the chrome owns the play/pause control
-  // and the API key + voice, and drives this over postMessage. DOM tokenization is
-  // non-destructive and runtime-only — words are wrapped in inline spans in the
-  // live iframe only, never in the saved artifact or the export (which strips the
-  // SDK), exactly like the Mermaid/layout enhancements. The DOM-free tokenization
-  // and alignment→timing math live in the injected `readAloud` helpers so they can
-  // be unit tested without a browser or an ElevenLabs key.
+  // Read-aloud engine: word-synced, in-place highlighting driven by ElevenLabs
+  // character-level alignment. Split across the frame boundary for security: the
+  // ElevenLabs API key stays in the chrome (a real origin with localStorage) and
+  // the chrome performs the fetch, so the key NEVER enters this sandboxed artifact
+  // frame — artifact-authored JS could otherwise listen for the postMessage and
+  // exfiltrate it. This half owns only what genuinely needs the article DOM, which
+  // the chrome cannot reach: it tokenizes the rendered text into per-word spans,
+  // reports the plain reading-order text back to the chrome to synthesize, then
+  // plays the returned audio and advances the highlight from the returned
+  // alignment. DOM tokenization is non-destructive and runtime-only — words are
+  // wrapped in inline spans in the live iframe only, never in the saved artifact or
+  // the export (which strips the SDK), exactly like the Mermaid/layout
+  // enhancements. The DOM-free tokenization and alignment→timing math live in the
+  // injected `readAloud` helpers so they can be unit tested without a browser.
   // ---------------------------------------------------------------------------
-
-  const READ_TTS_MODEL = "eleven_multilingual_v2";
-  const READ_OUTPUT_FORMAT = "mp3_44100_128";
 
   /** @type {HTMLAudioElement | null} */
   let readAudio = null;
@@ -1057,13 +1073,9 @@ export function createArtifactSdk(
   /** @type {HTMLElement[]} */
   let readWordSpans = [];
   let readTokenized = false;
-  /** @type {string | null} */
-  let readSignature = null;
   let readState = "idle";
   let readLastActive = -1;
   let readUserScrolledAt = 0;
-  /** @type {AbortController | null} */
-  let readAbort = null;
 
   function postReadState(state, extra) {
     readState = state;
@@ -1213,18 +1225,13 @@ export function createArtifactSdk(
     if (readAudio && readAudio.src && readAudio.src.startsWith("blob:")) URL.revokeObjectURL(readAudio.src);
   }
 
-  async function startReading(apiKey, voiceId) {
-    if (!apiKey) {
-      postReadState("error", { error: "Add your ElevenLabs API key in the read-aloud settings." });
-      return;
-    }
-    if (!voiceId) {
-      postReadState("error", { error: "Pick a voice in the read-aloud settings." });
-      return;
-    }
-
+  // Chrome asked us to get ready: tokenize the article and hand back the plain
+  // reading-order text (and word count) so the CHROME — which holds the key — can
+  // call ElevenLabs. We deliberately send only the derived text out, and never
+  // receive the key in. Reports an error state when there is nothing to read.
+  function prepareReading() {
     ensureReadStyle();
-    const audio = ensureReadAudio();
+    ensureReadAudio();
     tokenizeForReading();
 
     const speech = buildSpeechText(readWords);
@@ -1232,58 +1239,24 @@ export function createArtifactSdk(
       postReadState("error", { error: "No readable text found in this artifact." });
       return;
     }
+    parent.postMessage({ type: "lavish:readReady", speechText: speech, wordCount: readWords.length }, "*");
+  }
 
-    // Same voice + same text as the loaded audio → resume rather than regenerate.
-    const signature = voiceId + " " + speech;
-    if (signature === readSignature && audio.src) {
-      audio.play().catch((err) => postReadState("error", { error: readErrorMessage(err) }));
-      return;
-    }
-
-    if (readAbort) readAbort.abort();
-    const controller = new AbortController();
-    readAbort = controller;
-    audio.pause();
+  // Chrome fetched the audio + alignment (the key stayed in the chrome) and sent
+  // them down. Map the alignment onto the word spans, load the audio, and play.
+  function loadReadAudio(audioBase64, alignment) {
+    const audio = ensureReadAudio();
+    applyReadTimings(mapAlignmentToWordTimings(alignment, readWords.length));
+    revokeReadAudioSrc();
+    audio.src = URL.createObjectURL(base64ToBlob(audioBase64, "audio/mpeg"));
+    readLastActive = -1;
     clearReadHighlight();
-    readSignature = signature;
-    postReadState("loading");
+    audio.play().catch((err) => postReadState("error", { error: readErrorMessage(err) }));
+  }
 
-    try {
-      const response = await fetch(
-        "https://api.elevenlabs.io/v1/text-to-speech/" +
-          encodeURIComponent(voiceId) +
-          "/with-timestamps?output_format=" +
-          READ_OUTPUT_FORMAT,
-        {
-          method: "POST",
-          headers: { "xi-api-key": apiKey, "content-type": "application/json" },
-          body: JSON.stringify({ text: speech, model_id: READ_TTS_MODEL }),
-          signal: controller.signal,
-        },
-      );
-      if (!response.ok) {
-        let detail = "HTTP " + response.status;
-        try {
-          const errBody = await response.json();
-          detail = errBody?.detail?.message || errBody?.detail || errBody?.message || detail;
-        } catch {
-          // Keep the HTTP status fallback if the error body isn't JSON.
-        }
-        throw new Error(String(detail));
-      }
-      const data = await response.json();
-      if (controller.signal.aborted) return;
-
-      const alignment = data.alignment || data.normalized_alignment;
-      applyReadTimings(mapAlignmentToWordTimings(alignment, readWords.length));
-
-      revokeReadAudioSrc();
-      audio.src = URL.createObjectURL(base64ToBlob(data.audio_base64, "audio/mpeg"));
-      readLastActive = -1;
-      await audio.play();
-    } catch (err) {
-      if (err && /** @type {any} */ (err).name === "AbortError") return;
-      postReadState("error", { error: readErrorMessage(err) });
+  function playReadAudio() {
+    if (readAudio && readAudio.src) {
+      readAudio.play().catch((err) => postReadState("error", { error: readErrorMessage(err) }));
     }
   }
 
@@ -1300,8 +1273,6 @@ export function createArtifactSdk(
   }
 
   function stopReading() {
-    if (readAbort) readAbort.abort();
-    readAbort = null;
     if (readAudio) {
       readAudio.pause();
       try {
@@ -1338,7 +1309,11 @@ export function createArtifactSdk(
       window.scrollTo(Number(msg.x) || 0, Number(msg.y) || 0);
     }
     if (msg.type === "lavish:read") {
-      if (msg.action === "play") startReading(String(msg.apiKey || ""), String(msg.voiceId || ""));
+      // The key never appears in any of these messages — the chrome does the
+      // ElevenLabs fetch and only ships audio + alignment down via "load".
+      if (msg.action === "prepare") prepareReading();
+      else if (msg.action === "load") loadReadAudio(String(msg.audioBase64 || ""), msg.alignment);
+      else if (msg.action === "play") playReadAudio();
       else if (msg.action === "pause") pauseReading();
       else if (msg.action === "stop") stopReading();
     }
