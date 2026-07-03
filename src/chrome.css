@@ -215,6 +215,155 @@ body.lavish {
   left: 16px;
   background: var(--accent-ink);
 }
+.read-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.read-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px 0 10px;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--fg-dim);
+  border-radius: 9px;
+  font-family: inherit;
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.read-toggle:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--steel-700);
+  color: var(--fg);
+}
+.read-toggle:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.read-toggle[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.read-icon {
+  display: none;
+  align-items: center;
+  justify-content: center;
+}
+.read-toggle[data-state="playing"] .read-icon-pause {
+  display: inline-flex;
+}
+.read-toggle[data-state="loading"] .read-icon-loading {
+  display: inline-flex;
+}
+.read-toggle:not([data-state="playing"]):not([data-state="loading"]) .read-icon-play {
+  display: inline-flex;
+}
+.read-settings-wrap {
+  position: relative;
+  flex-shrink: 0;
+}
+.read-settings-button {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--fg-dim);
+  border-radius: 9px;
+  cursor: pointer;
+  padding: 0;
+}
+.read-settings-button:hover:not(:disabled),
+.read-settings-button[aria-expanded="true"] {
+  border-color: var(--border-strong);
+  background: var(--steel-700);
+  color: var(--fg);
+}
+.read-settings-button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.read-menu {
+  right: 0;
+  top: 42px;
+  width: min(300px, calc(100vw - 24px));
+  display: grid;
+  gap: 10px;
+}
+.read-menu-label {
+  padding: 2px 2px 0;
+}
+.read-field {
+  display: grid;
+  gap: 5px;
+  font-size: var(--text-xs, 11px);
+  color: var(--fg-muted);
+}
+.read-field select,
+.read-field input {
+  width: 100%;
+  height: 32px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-bar);
+  color: var(--fg);
+  font-family: inherit;
+  font-size: var(--text-sm);
+}
+.read-field input:focus,
+.read-field select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+.read-menu-actions {
+  display: flex;
+  gap: 8px;
+}
+.read-menu-save,
+.read-menu-clear {
+  flex: 1;
+  height: 30px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  cursor: pointer;
+  font-family: inherit;
+  font-size: var(--text-sm);
+}
+.read-menu-save {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: var(--w-bold);
+}
+.read-menu-clear {
+  background: transparent;
+  color: var(--fg-dim);
+}
+.read-menu-clear:hover {
+  background: var(--steel-700);
+  color: var(--fg);
+}
+.read-status {
+  min-height: 14px;
+  font-size: var(--text-xs, 11px);
+  color: var(--fg-muted);
+}
+.read-status.error {
+  color: var(--danger, #ff6b6b);
+}
+.read-note {
+  margin: 0;
+  font-size: var(--text-xs, 11px);
+  line-height: 1.4;
+  color: var(--fg-faint);
+}
 .more-wrap {
   position: relative;
   flex-shrink: 0;

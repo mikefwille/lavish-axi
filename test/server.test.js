@@ -113,6 +113,55 @@ test("chrome sandbox does not grant modal prompts", () => {
   assert.doesNotMatch(html, /sandbox="[^"]*allow-modals/);
 });
 
+test("chrome exposes a read-aloud play/pause control and settings in the top bar", () => {
+  const html = createChromeHtml({ key: "abc", file: "/tmp/artifact.html" });
+
+  assert.match(html, /id="readToggle"/);
+  assert.match(html, /id="readSettingsButton"/);
+  assert.match(html, /id="readVoice"/);
+  assert.match(html, /id="readApiKey"/);
+  // George is the reference player's default voice.
+  assert.match(html, /value="JBFqnCBsd6RMkjVDRZzb"/);
+});
+
+test("artifact iframe allows autoplay so read-aloud audio can start", () => {
+  const html = createChromeHtml({ key: "abc", file: "/tmp/artifact.html" });
+
+  assert.match(html, /<iframe id="artifact"[^>]*\ballow="autoplay"/);
+});
+
+test("chrome client drives read-aloud over postMessage and persists key/voice locally", async () => {
+  const source = await chromeClientSource();
+
+  assert.match(source, /type:\s*["']lavish:read["'],\s*action:\s*["']play["']/);
+  assert.match(source, /type:\s*["']lavish:read["'],\s*action:\s*["']pause["']/);
+  assert.match(source, /lavish:readState/);
+  assert.match(source, /lavish-axi:read:apiKey/);
+  assert.match(source, /lavish-axi:read:voice/);
+});
+
+test("artifact SDK ships the read-aloud engine and its shared helpers as same-scope consts", () => {
+  const js = createSdkJs("abc");
+
+  for (const name of ["splitTextRuns", "buildSpeechText", "mapAlignmentToWordTimings", "findActiveWordIndex"]) {
+    assert.match(js, new RegExp(`const ${name}=`));
+  }
+  assert.match(js, /const readAloudHelpers=\{[^}]*mapAlignmentToWordTimings[^}]*\}/);
+  // The engine reaches ElevenLabs' character-aligned endpoint and drives in-place spans.
+  assert.match(js, /with-timestamps/);
+  assert.match(js, /lavish-read-word/);
+  assert.match(js, /lavish:readState/);
+});
+
+test("read-aloud word wrapping is runtime-only and never persisted to the artifact", async () => {
+  // The engine wraps words in the live DOM only; nothing writes back to disk or
+  // the export, mirroring the Mermaid/layout enhancements.
+  const sdk = await readFile(new URL("../src/artifact-sdk.js", import.meta.url), "utf8");
+
+  assert.match(sdk, /non-destructive and runtime-only/);
+  assert.doesNotMatch(sdk, /outerHTML\s*=/);
+});
+
 test("artifact SDK uses a custom annotation card instead of browser prompts", () => {
   const js = createSdkJs("abc");
 
@@ -2389,7 +2438,7 @@ test("layout gate curtain reuses the ended overlay card styling", async () => {
   assert.match(html, /<body class="lavish layout-gate-active">/);
   assert.match(
     html,
-    /<iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-downloads" data-artifact-src="\/artifact\/abc\/index\.html"><\/iframe>/,
+    /<iframe id="artifact" sandbox="allow-scripts allow-forms allow-popups allow-downloads" allow="autoplay" data-artifact-src="\/artifact\/abc\/index\.html"><\/iframe>/,
   );
   assert.doesNotMatch(html, /<iframe id="artifact"[^>]* src=/);
   assert.match(html, /class="ended-overlay layout-gate-overlay" id="layoutGateOverlay"/);

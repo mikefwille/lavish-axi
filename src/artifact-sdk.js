@@ -1,6 +1,7 @@
-/* global CSS, Element, MutationObserver, ResizeObserver, document, getComputedStyle, parent, window */
+/* global CSS, Element, MutationObserver, NodeFilter, ResizeObserver, document, getComputedStyle, parent, window */
 
 import * as mermaidHelpers from "./mermaid-node.js";
+import * as readAloudHelpers from "./read-aloud.js";
 
 export const LAVISH_INTERNAL_QUEUE_KEY = "_lavishQueueKey";
 
@@ -195,8 +196,10 @@ export function createArtifactSdk(
   deriveQueueKey,
   isNativeInteractive = isNativeInteractiveControl,
   mermaid = mermaidHelpers,
+  readAloud = readAloudHelpers,
 ) {
   const { isMermaidSvg, mermaidNodeFrom, mermaidNodeElement } = mermaid;
+  const { splitTextRuns, buildSpeechText, mapAlignmentToWordTimings, findActiveWordIndex } = readAloud;
   let annotationMode = true;
   let hovered = null;
   let selected = null;
@@ -263,8 +266,14 @@ export function createArtifactSdk(
   // Hover and click must outline the exact element they annotate. Clicking inside
   // a Mermaid diagram annotates the whole <g> node, so resolve a raw event target
   // up to that node before highlighting; every other element annotates itself.
+  // Read-aloud wraps each word in a `.lavish-read-word` span at runtime; those are
+  // an implementation detail, so an event landing on one annotates the logical
+  // block it lives in (restoring pre-tokenization annotation behavior) instead of
+  // a single word.
   function annotationTargetEl(el) {
-    return mermaidNodeElement(el) || el;
+    const node = mermaidNodeElement(el) || el;
+    const wordSpan = node && node.closest ? node.closest(".lavish-read-word") : null;
+    return wordSpan?.parentElement || node;
   }
 
   // ---------------------------------------------------------------------------
@@ -1026,6 +1035,290 @@ export function createArtifactSdk(
     setTimeout(() => textarea.focus(), 0);
   }
 
+  // ---------------------------------------------------------------------------
+  // Read-aloud engine: ElevenLabs character-aligned TTS with word-synced, in-place
+  // highlighting. Lives in the SDK because the chrome (a separate, sandboxed
+  // origin) cannot touch the article DOM; the chrome owns the play/pause control
+  // and the API key + voice, and drives this over postMessage. DOM tokenization is
+  // non-destructive and runtime-only — words are wrapped in inline spans in the
+  // live iframe only, never in the saved artifact or the export (which strips the
+  // SDK), exactly like the Mermaid/layout enhancements. The DOM-free tokenization
+  // and alignment→timing math live in the injected `readAloud` helpers so they can
+  // be unit tested without a browser or an ElevenLabs key.
+  // ---------------------------------------------------------------------------
+
+  const READ_TTS_MODEL = "eleven_multilingual_v2";
+  const READ_OUTPUT_FORMAT = "mp3_44100_128";
+
+  /** @type {HTMLAudioElement | null} */
+  let readAudio = null;
+  /** @type {{ text: string, startTime: (number|null), endTime: (number|null) }[]} */
+  let readWords = [];
+  /** @type {HTMLElement[]} */
+  let readWordSpans = [];
+  let readTokenized = false;
+  /** @type {string | null} */
+  let readSignature = null;
+  let readState = "idle";
+  let readLastActive = -1;
+  let readUserScrolledAt = 0;
+  /** @type {AbortController | null} */
+  let readAbort = null;
+
+  function postReadState(state, extra) {
+    readState = state;
+    parent.postMessage(Object.assign({ type: "lavish:readState", state }, extra || {}), "*");
+  }
+
+  function ensureReadStyle() {
+    if (document.getElementById("lavish-read-style")) return;
+    const style = document.createElement("style");
+    style.id = "lavish-read-style";
+    style.setAttribute("data-lavish-ui", "read-style");
+    // Kept neutral so it reads well over any artifact background in light or dark.
+    // Purple mirrors the reference TTS player's highlight system.
+    style.textContent =
+      ".lavish-read-word{border-radius:3px;transition:background-color .08s ease,box-shadow .08s ease}" +
+      ".lavish-read-word.lavish-read-active{background:rgba(168,85,247,.24);box-shadow:0 0 0 1px rgba(168,85,247,.65)}" +
+      ".lavish-read-word.lavish-read-played{opacity:.72}";
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function ensureReadAudio() {
+    if (readAudio) return readAudio;
+    const audio = /** @type {HTMLAudioElement} */ (document.createElement("audio"));
+    // Mark as Lavish UI so annotation, the layout audit, and DOM snapshots skip it.
+    audio.setAttribute("data-lavish-ui", "read-audio");
+    audio.style.display = "none";
+    audio.preload = "auto";
+    document.documentElement.appendChild(audio);
+    audio.addEventListener("timeupdate", syncReadHighlight);
+    audio.addEventListener("seeked", syncReadHighlight);
+    audio.addEventListener("play", () => postReadState("playing"));
+    audio.addEventListener("pause", () => {
+      if (readState !== "ended" && readState !== "idle") postReadState("paused");
+    });
+    audio.addEventListener("ended", () => {
+      clearReadHighlight();
+      postReadState("ended");
+    });
+    readAudio = audio;
+    return audio;
+  }
+
+  function readableTextNode(node) {
+    if (!node || !node.nodeValue || !/\S/.test(node.nodeValue)) return false;
+    const parent = node.parentElement;
+    if (!parent || !parent.closest) return false;
+    if (parent.closest("script,style,noscript,svg,[data-lavish-ui],.lavish-read-word")) return false;
+    // Skip text that is not laid out (display:none / detached), so we never read
+    // or wrap hidden content.
+    if (parent.getClientRects && parent.getClientRects().length === 0) return false;
+    return true;
+  }
+
+  // Wrap every word of the article's rendered text in an inline `.lavish-read-word`
+  // span, in reading order, building the parallel word/span lists the engine drives.
+  // Runs once per session; the wrapping persists only in the live DOM.
+  function tokenizeForReading() {
+    if (readTokenized) return;
+    readTokenized = true;
+    readWords = [];
+    readWordSpans = [];
+    if (!document.body) return;
+
+    const textNodes = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => (readableTextNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
+    });
+    let current = walker.nextNode();
+    while (current) {
+      textNodes.push(current);
+      current = walker.nextNode();
+    }
+
+    for (const node of textNodes) {
+      const runs = splitTextRuns(node.nodeValue || "");
+      if (!runs.some((run) => run.isWord)) continue;
+      const fragment = document.createDocumentFragment();
+      for (const run of runs) {
+        if (!run.isWord) {
+          fragment.appendChild(document.createTextNode(run.text));
+          continue;
+        }
+        const span = document.createElement("span");
+        span.className = "lavish-read-word";
+        span.textContent = run.text;
+        fragment.appendChild(span);
+        readWords.push({ text: run.text, startTime: null, endTime: null });
+        readWordSpans.push(span);
+      }
+      node.parentNode?.replaceChild(fragment, node);
+    }
+  }
+
+  function applyReadTimings(timings) {
+    for (let i = 0; i < readWords.length; i++) {
+      const timing = timings[i];
+      readWords[i].startTime = timing ? timing.startTime : null;
+      readWords[i].endTime = timing ? timing.endTime : null;
+    }
+  }
+
+  function clearReadHighlight() {
+    for (const span of readWordSpans) span.classList.remove("lavish-read-active", "lavish-read-played");
+    readLastActive = -1;
+  }
+
+  function maybeScrollReadWordIntoView(el) {
+    // Don't fight a user who just scrolled the article themselves.
+    if (Date.now() - readUserScrolledAt < 2000) return;
+    const rect = el.getBoundingClientRect();
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight || 0;
+    if (!viewportHeight) return;
+    if (rect.top < viewportHeight * 0.2 || rect.bottom > viewportHeight * 0.8) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }
+
+  function syncReadHighlight() {
+    if (!readWords.length || !readAudio) return;
+    const idx = findActiveWordIndex(readWords, readAudio.currentTime || 0);
+    if (idx === readLastActive) return;
+
+    if (readLastActive >= 0 && readWordSpans[readLastActive]) {
+      readWordSpans[readLastActive].classList.remove("lavish-read-active");
+      readWordSpans[readLastActive].classList.add("lavish-read-played");
+    }
+    // Moved backwards (seek/rewind): strip "played" from everything past the new word.
+    if (idx < readLastActive) {
+      for (let i = idx; i < readWordSpans.length; i++) readWordSpans[i]?.classList.remove("lavish-read-played");
+    }
+    if (idx >= 0 && readWordSpans[idx]) {
+      readWordSpans[idx].classList.add("lavish-read-active");
+      readWordSpans[idx].classList.remove("lavish-read-played");
+      maybeScrollReadWordIntoView(readWordSpans[idx]);
+    }
+    readLastActive = idx;
+  }
+
+  function base64ToBlob(base64, type) {
+    const binary = atob(base64 || "");
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return new Blob([bytes], { type });
+  }
+
+  function revokeReadAudioSrc() {
+    if (readAudio && readAudio.src && readAudio.src.startsWith("blob:")) URL.revokeObjectURL(readAudio.src);
+  }
+
+  async function startReading(apiKey, voiceId) {
+    if (!apiKey) {
+      postReadState("error", { error: "Add your ElevenLabs API key in the read-aloud settings." });
+      return;
+    }
+    if (!voiceId) {
+      postReadState("error", { error: "Pick a voice in the read-aloud settings." });
+      return;
+    }
+
+    ensureReadStyle();
+    const audio = ensureReadAudio();
+    tokenizeForReading();
+
+    const speech = buildSpeechText(readWords);
+    if (!speech.trim()) {
+      postReadState("error", { error: "No readable text found in this artifact." });
+      return;
+    }
+
+    // Same voice + same text as the loaded audio → resume rather than regenerate.
+    const signature = voiceId + " " + speech;
+    if (signature === readSignature && audio.src) {
+      audio.play().catch((err) => postReadState("error", { error: readErrorMessage(err) }));
+      return;
+    }
+
+    if (readAbort) readAbort.abort();
+    const controller = new AbortController();
+    readAbort = controller;
+    audio.pause();
+    clearReadHighlight();
+    readSignature = signature;
+    postReadState("loading");
+
+    try {
+      const response = await fetch(
+        "https://api.elevenlabs.io/v1/text-to-speech/" +
+          encodeURIComponent(voiceId) +
+          "/with-timestamps?output_format=" +
+          READ_OUTPUT_FORMAT,
+        {
+          method: "POST",
+          headers: { "xi-api-key": apiKey, "content-type": "application/json" },
+          body: JSON.stringify({ text: speech, model_id: READ_TTS_MODEL }),
+          signal: controller.signal,
+        },
+      );
+      if (!response.ok) {
+        let detail = "HTTP " + response.status;
+        try {
+          const errBody = await response.json();
+          detail = errBody?.detail?.message || errBody?.detail || errBody?.message || detail;
+        } catch {
+          // Keep the HTTP status fallback if the error body isn't JSON.
+        }
+        throw new Error(String(detail));
+      }
+      const data = await response.json();
+      if (controller.signal.aborted) return;
+
+      const alignment = data.alignment || data.normalized_alignment;
+      applyReadTimings(mapAlignmentToWordTimings(alignment, readWords.length));
+
+      revokeReadAudioSrc();
+      audio.src = URL.createObjectURL(base64ToBlob(data.audio_base64, "audio/mpeg"));
+      readLastActive = -1;
+      await audio.play();
+    } catch (err) {
+      if (err && /** @type {any} */ (err).name === "AbortError") return;
+      postReadState("error", { error: readErrorMessage(err) });
+    }
+  }
+
+  function readErrorMessage(err) {
+    if (err && /** @type {any} */ (err).name === "NotAllowedError") {
+      return "The browser blocked audio autoplay. Press play again to start.";
+    }
+    return err instanceof Error ? err.message : String(err);
+  }
+
+  function pauseReading() {
+    if (readAudio && !readAudio.paused) readAudio.pause();
+    else postReadState(readState === "playing" ? "paused" : readState);
+  }
+
+  function stopReading() {
+    if (readAbort) readAbort.abort();
+    readAbort = null;
+    if (readAudio) {
+      readAudio.pause();
+      try {
+        readAudio.currentTime = 0;
+      } catch {
+        // Some browsers reject currentTime before metadata loads; ignore.
+      }
+    }
+    clearReadHighlight();
+    postReadState("idle");
+  }
+
+  // Track user scrolling inside the iframe so auto-scroll-into-view backs off while
+  // the reader is actively scrolling the article by hand.
+  window.addEventListener("wheel", () => (readUserScrolledAt = Date.now()), { passive: true });
+  window.addEventListener("touchmove", () => (readUserScrolledAt = Date.now()), { passive: true });
+
   /** @type {Window & { lavish?: unknown }} */ (window).lavish = {
     queuePrompt,
     sendQueuedPrompts,
@@ -1043,6 +1336,11 @@ export function createArtifactSdk(
     }
     if (msg.type === "lavish:restoreScroll") {
       window.scrollTo(Number(msg.x) || 0, Number(msg.y) || 0);
+    }
+    if (msg.type === "lavish:read") {
+      if (msg.action === "play") startReading(String(msg.apiKey || ""), String(msg.voiceId || ""));
+      else if (msg.action === "pause") pauseReading();
+      else if (msg.action === "stop") stopReading();
     }
   });
 

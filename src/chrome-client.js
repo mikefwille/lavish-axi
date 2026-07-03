@@ -50,7 +50,21 @@ const layoutGateCopy = /** @type {HTMLParagraphElement} */ (document.getElementB
 const layoutGateAction = /** @type {HTMLButtonElement} */ (document.getElementById("layoutGateAction"));
 const layoutIssueBanner = /** @type {HTMLDivElement} */ (document.getElementById("layoutIssueBanner"));
 const sendHint = /** @type {HTMLSpanElement} */ (document.getElementById("sendHint"));
+const readToggle = /** @type {HTMLButtonElement} */ (document.getElementById("readToggle"));
+const readLabel = /** @type {HTMLSpanElement} */ (document.getElementById("readLabel"));
+const readSettingsWrap = /** @type {HTMLDivElement} */ (document.getElementById("readSettingsWrap"));
+const readSettingsButton = /** @type {HTMLButtonElement} */ (document.getElementById("readSettingsButton"));
+const readMenu = /** @type {HTMLDivElement} */ (document.getElementById("readMenu"));
+const readVoice = /** @type {HTMLSelectElement} */ (document.getElementById("readVoice"));
+const readApiKey = /** @type {HTMLInputElement} */ (document.getElementById("readApiKey"));
+const readApiKeySave = /** @type {HTMLButtonElement} */ (document.getElementById("readApiKeySave"));
+const readApiKeyClear = /** @type {HTMLButtonElement} */ (document.getElementById("readApiKeyClear"));
+const readStatus = /** @type {HTMLDivElement} */ (document.getElementById("readStatus"));
 const artifactSrc = frame.dataset.artifactSrc || frame.getAttribute?.("data-artifact-src") || frame.src || "";
+
+const readApiKeyStorageKey = "lavish-axi:read:apiKey";
+const readVoiceStorageKey = "lavish-axi:read:voice";
+let readState = "idle";
 
 const queued = loadQueuedPrompts();
 let annotation = true;
@@ -170,6 +184,7 @@ function setMenuOpen(button, menu, open) {
 function closeMenus() {
   setMenuOpen(moreButton, moreMenu, false);
   setMenuOpen(sendCaret, sendMenu, false);
+  if (readSettingsButton && readMenu) setMenuOpen(readSettingsButton, readMenu, false);
 }
 
 function toggleMenu(button, menu) {
@@ -499,6 +514,11 @@ function markSessionEnded() {
   layoutGateManuallyBypassed = true;
   revealLayoutGate();
   postToFrame({ type: "lavish:setAnnotationMode", enabled: false });
+  postToFrame({ type: "lavish:read", action: "stop" });
+  if (readToggle) readToggle.disabled = true;
+  if (readSettingsButton) readSettingsButton.disabled = true;
+  readState = "idle";
+  updateReadUi("idle");
   endedOverlay.hidden = false;
 }
 
@@ -676,12 +696,120 @@ async function reloadAfterServerRestart() {
   location.reload();
 }
 
+// --- Read aloud --------------------------------------------------------------
+// The chrome owns the play/pause control plus the API key and voice (it can use
+// localStorage; the sandboxed artifact iframe has an opaque origin and cannot).
+// The reading engine itself lives in the injected SDK inside the iframe; we drive
+// it over postMessage and reflect its reported state back onto the button.
+
+function readLocalStorage(storageKey) {
+  try {
+    return localStorage.getItem(storageKey) || "";
+  } catch {
+    return "";
+  }
+}
+
+function writeLocalStorage(storageKey, value) {
+  try {
+    if (value) localStorage.setItem(storageKey, value);
+    else localStorage.removeItem(storageKey);
+  } catch {
+    // Persistence is best-effort; the control still works for this session.
+  }
+}
+
+function getReadApiKey() {
+  return readLocalStorage(readApiKeyStorageKey).trim();
+}
+
+function getReadVoiceId() {
+  return readLocalStorage(readVoiceStorageKey).trim() || (readVoice ? readVoice.value : "");
+}
+
+function setReadStatus(text, kind) {
+  if (!readStatus) return;
+  readStatus.textContent = text || "";
+  readStatus.classList.toggle("error", kind === "error");
+}
+
+const readLabels = {
+  idle: "Read aloud",
+  loading: "Loading...",
+  playing: "Pause",
+  paused: "Resume",
+  ended: "Read aloud",
+  error: "Read aloud",
+};
+
+function updateReadUi(state, error) {
+  if (!readToggle) return;
+  readToggle.dataset.state = state;
+  const active = state === "playing" || state === "loading";
+  readToggle.setAttribute("aria-pressed", String(active));
+  if (readLabel) readLabel.textContent = readLabels[state] || "Read aloud";
+  if (state === "error" && error) setReadStatus(String(error), "error");
+  else if (state === "loading") setReadStatus("Generating audio...");
+  else if (state === "playing" || state === "paused" || state === "idle") setReadStatus("");
+}
+
+function toggleRead() {
+  if (ended || !readToggle) return;
+  if (readState === "playing") {
+    postToFrame({ type: "lavish:read", action: "pause" });
+    return;
+  }
+  if (readState === "loading") return;
+
+  const apiKey = getReadApiKey();
+  if (!apiKey) {
+    closeMenus();
+    setMenuOpen(readSettingsButton, readMenu, true);
+    setReadStatus("Add your ElevenLabs API key to start.", "error");
+    readApiKey?.focus();
+    return;
+  }
+  setReadStatus("");
+  postToFrame({ type: "lavish:read", action: "play", apiKey, voiceId: getReadVoiceId() });
+}
+
+function initReadControls() {
+  if (!readToggle) return;
+  const savedVoice = readLocalStorage(readVoiceStorageKey);
+  if (savedVoice && readVoice) readVoice.value = savedVoice;
+  if (getReadApiKey()) setReadStatus("Key saved.");
+  updateReadUi("idle");
+
+  readToggle.onclick = toggleRead;
+  readSettingsButton.onclick = () => toggleMenu(readSettingsButton, readMenu);
+  readApiKeySave.onclick = () => {
+    const value = readApiKey.value.trim();
+    if (!value) {
+      setReadStatus("Enter a key first.", "error");
+      return;
+    }
+    writeLocalStorage(readApiKeyStorageKey, value);
+    readApiKey.value = "";
+    setReadStatus("Key saved.");
+  };
+  readApiKeyClear.onclick = () => {
+    writeLocalStorage(readApiKeyStorageKey, "");
+    readApiKey.value = "";
+    setReadStatus("Key cleared.");
+  };
+  readVoice.onchange = () => writeLocalStorage(readVoiceStorageKey, readVoice.value);
+}
+
 window.addEventListener("message", (event) => {
   if (event.source !== frame.contentWindow) return;
 
   const msg = event.data || {};
   if (msg.type === "lavish:queuePrompt") {
     enqueuePrompt(msg.prompt);
+  }
+  if (msg.type === "lavish:readState") {
+    readState = String(msg.state || "idle");
+    updateReadUi(readState, msg.error);
   }
   if (msg.type === "lavish:snapshot") {
     const snapshotAction = snapshotRequests.shift() || "submit";
@@ -744,6 +872,9 @@ document.addEventListener("mousedown", (event) => {
   const target = /** @type {Node} */ (event.target);
   if (!moreMenu.hidden && !moreWrap.contains(target)) setMenuOpen(moreButton, moreMenu, false);
   if (!sendMenu.hidden && !sendActions.contains(target)) setMenuOpen(sendCaret, sendMenu, false);
+  if (readMenu && !readMenu.hidden && readSettingsWrap && !readSettingsWrap.contains(target)) {
+    setMenuOpen(readSettingsButton, readMenu, false);
+  }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
@@ -770,5 +901,6 @@ events.addEventListener("chat-sync", (event) => syncChat(JSON.parse(event.data).
 events.addEventListener("agent-presence", (event) => setAgentPresence(JSON.parse(event.data).state));
 
 render();
+initReadControls();
 initialChat.forEach((item) => addChat(item.role, item.text));
 setAgentPresence("waiting");
