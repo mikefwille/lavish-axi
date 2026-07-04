@@ -19,6 +19,7 @@ import {
 } from "./artifact-sdk.js";
 import * as mermaidNode from "./mermaid-node.js";
 import * as readAloud from "./read-aloud.js";
+import { createReaderObjectDetection } from "./reader-objects.js";
 import {
   buildSelfContainedHtml,
   exportFileName,
@@ -921,6 +922,10 @@ export function createSdkJs(key) {
   const readAloudHelperEntries = Object.entries(readAloud).filter(([, value]) => typeof value === "function");
   const readAloudHelperDecls = readAloudHelperEntries.map(([name, fn]) => `const ${name}=${fn.toString()};`).join("\n");
   const readAloudHelperKeys = readAloudHelperEntries.map(([name]) => name).join(", ");
+  // Reader-mode object detection is a single self-contained factory (private
+  // helpers + const Sets and all), so — unlike the export-per-helper mermaid/read
+  // modules — it serializes with one `.toString()` and is invoked to build the
+  // helper object the SDK receives.
   return `(() => {
 const key=${JSON.stringify(key)};
 void key;
@@ -934,7 +939,9 @@ ${mermaidHelperDecls}
 const mermaidHelpers={ ${mermaidHelperKeys} };
 ${readAloudHelperDecls}
 const readAloudHelpers={ ${readAloudHelperKeys} };
-(${createArtifactSdk.toString()})(deriveQueueKey, isNativeInteractiveControl, mermaidHelpers, readAloudHelpers);
+const createReaderObjectDetection=${createReaderObjectDetection.toString()};
+const readerObjectHelpers=createReaderObjectDetection();
+(${createArtifactSdk.toString()})(deriveQueueKey, isNativeInteractiveControl, mermaidHelpers, readAloudHelpers, readerObjectHelpers);
 })();`;
 }
 

@@ -2,6 +2,7 @@
 
 import * as mermaidHelpers from "./mermaid-node.js";
 import * as readAloudHelpers from "./read-aloud.js";
+import * as readerObjectHelpers from "./reader-objects.js";
 
 export const LAVISH_INTERNAL_QUEUE_KEY = "_lavishQueueKey";
 
@@ -197,10 +198,15 @@ export function createArtifactSdk(
   isNativeInteractive = isNativeInteractiveControl,
   mermaid = mermaidHelpers,
   readAloud = readAloudHelpers,
+  reader = readerObjectHelpers,
 ) {
   const { isMermaidSvg, mermaidNodeFrom, mermaidNodeElement } = mermaid;
   const { splitTextRuns, buildSpeechText, createAlignmentConsumer, findActiveWordIndex } = readAloud;
+  const { collectReaderObjects } = reader;
   let annotationMode = true;
+  // Reader mode is the third top-bar mode (Explore / Annotate / Read). While it is
+  // on, annotation is off and hovering an object reveals a floating play button.
+  let readMode = false;
   let hovered = null;
   let selected = null;
   let ignoreNextClick = false;
@@ -552,6 +558,21 @@ export function createArtifactSdk(
     // Freeze Mermaid pan/zoom while annotating so nodes sit at stable screen
     // positions and a click resolves cleanly to one node instead of panning.
     setMermaidFrozen(annotationMode);
+  }
+
+  // The three top-bar modes are mutually exclusive; the chrome owns which is
+  // active and posts `lavish:setMode`. Annotate keeps the existing click-to-
+  // annotate behavior; Read reveals per-object play buttons on hover; Explore is
+  // neither (free interaction / Mermaid pan-zoom).
+  function setMode(mode) {
+    readMode = mode === "read";
+    setAnnotationMode(mode === "annotate");
+    if (readMode) {
+      ensureReaderRuntime();
+      scheduleReaderCollect();
+    } else {
+      hideReaderAffordance();
+    }
   }
 
   function queuePrompt(prompt, options = {}) {
@@ -1073,11 +1094,27 @@ export function createArtifactSdk(
 
   /** @type {HTMLAudioElement | null} */
   let readAudio = null;
-  /** @type {{ text: string, startTime: (number|null), endTime: (number|null) }[]} */
+
+  // Per-object registry (report §4). Reader mode splits the article into small
+  // "listen for a bit" objects (a heading + its body, a whole list, a card) via
+  // `collectReaderObjects`; each object is tokenized lazily on first play and one
+  // ElevenLabs request per object covers it. One audio element plays one object at
+  // a time; `readWords`/`readWordSpans` are repointed at the active object so the
+  // alignment→highlight math below is byte-for-byte the old whole-doc path.
+  /** @typedef {{ text: string, startTime: (number|null), endTime: (number|null) }} ReadWord */
+  /** @typedef {{ roots: HTMLElement[], words: ReadWord[], spans: HTMLElement[], tokenized: boolean }} ReadObject */
+  /** @type {Map<string, ReadObject>} */
+  const readObjects = new Map();
+  /** @type {{ id: string, roots: HTMLElement[], words: number }[]} document-order list */
+  let readObjectOrder = [];
+  let readObjectsCollected = false;
+  /** id of the object whose audio the single audio element currently holds. */
+  let activeReadObjectId = null;
+
+  /** @type {ReadWord[]} the active object's word list (repointed on switch). */
   let readWords = [];
-  /** @type {HTMLElement[]} */
+  /** @type {HTMLElement[]} the active object's word spans (repointed on switch). */
   let readWordSpans = [];
-  let readTokenized = false;
   let readState = "idle";
   let readLastActive = -1;
   let readUserScrolledAt = 0;
@@ -1101,7 +1138,8 @@ export function createArtifactSdk(
 
   function postReadState(state, extra) {
     readState = state;
-    parent.postMessage(Object.assign({ type: "lavish:readState", state }, extra || {}), "*");
+    parent.postMessage(Object.assign({ type: "lavish:readState", state, objectId: activeReadObjectId }, extra || {}), "*");
+    refreshReaderAffordance();
   }
 
   function ensureReadStyle() {
@@ -1142,37 +1180,92 @@ export function createArtifactSdk(
     return audio;
   }
 
-  function readableTextNode(node) {
+  // A text node inside a reader object that should be read + word-wrapped. Mirrors
+  // the reader-objects exclusion set (report §3.2): skip Lavish's own runtime nodes,
+  // graphics, code, live form controls, editable regions, and hidden/undrawn text
+  // so the wrapped words match what `collectReaderObjects` counted as the object's
+  // text (keeping the word list 1:1 with the ElevenLabs alignment).
+  const readerTokenSkipSelector =
+    "script,style,noscript,svg,canvas,pre,form,button,input,select,textarea,option,label,summary," +
+    "[data-lavish-ui],[data-lavish-action],[contenteditable]:not([contenteditable='false'])," +
+    ".lavish-read-word,[aria-hidden='true']";
+
+  function readerTokenTextNode(node) {
     if (!node || !node.nodeValue || !/\S/.test(node.nodeValue)) return false;
     const parent = node.parentElement;
     if (!parent || !parent.closest) return false;
-    if (parent.closest("script,style,noscript,svg,[data-lavish-ui],.lavish-read-word")) return false;
-    // Skip text that is not laid out (display:none / detached), so we never read
-    // or wrap hidden content.
+    if (parent.closest(readerTokenSkipSelector)) return false;
+    // Skip text that is not laid out (display:none / detached).
     if (parent.getClientRects && parent.getClientRects().length === 0) return false;
     return true;
   }
 
-  // Wrap every word of the article's rendered text in an inline `.lavish-read-word`
-  // span, in reading order, building the parallel word/span lists the engine drives.
-  // Runs once per session; the wrapping persists only in the live DOM.
-  function tokenizeForReading() {
-    if (readTokenized) return;
-    readTokenized = true;
-    readWords = [];
-    readWordSpans = [];
-    if (!document.body) return;
+  // A stable-across-recollection id for an object, keyed off its first root element
+  // (via the same WeakMap `uid` used for annotation). If the DOM mutates so the
+  // grouping changes, the first root changes and the object re-tokenizes.
+  function readObjectId(roots) {
+    return roots && roots[0] ? "ro-" + uid(roots[0]) : "ro-none";
+  }
 
+  function sameRoots(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  // (Re)run object detection over the live DOM and rebuild the registry, preserving
+  // the tokenization of objects whose roots are unchanged (so a mutation elsewhere
+  // never re-wraps or re-charges an untouched object). Reports the ordered id list
+  // to the chrome for the Play-all sequencer.
+  function collectReadObjects() {
+    if (!document.body) return;
+    const found = collectReaderObjects(document.body, getComputedStyle);
+    /** @type {Map<string, ReadObject>} */
+    const next = new Map();
+    /** @type {{ id: string, roots: HTMLElement[], words: number }[]} */
+    const order = [];
+    for (const obj of found) {
+      const id = readObjectId(obj.roots);
+      if (next.has(id)) continue; // guard against duplicate ids from a shared first root
+      const prev = readObjects.get(id);
+      const entry =
+        prev && sameRoots(prev.roots, obj.roots) ? prev : { roots: obj.roots, words: [], spans: [], tokenized: false };
+      entry.roots = obj.roots;
+      next.set(id, entry);
+      order.push({ id, roots: obj.roots, words: obj.words });
+    }
+    readObjects.clear();
+    for (const [id, entry] of next) readObjects.set(id, entry);
+    readObjectOrder = order;
+    readObjectsCollected = true;
+    parent.postMessage(
+      { type: "lavish:readObjects", objects: order.map((o) => ({ id: o.id, wordCount: o.words })) },
+      "*",
+    );
+  }
+
+  // Wrap every word of one object's subtree(s) in inline `.lavish-read-word` spans,
+  // in reading order, building the object's parallel word/span lists. Lazy: runs on
+  // first play of that object; the wrapping persists only in the live DOM.
+  function tokenizeObject(entry) {
+    if (!entry || entry.tokenized) return;
+    entry.tokenized = true;
+    entry.words = [];
+    entry.spans = [];
+    for (const root of entry.roots) tokenizeReadRoot(root, entry);
+  }
+
+  function tokenizeReadRoot(root, entry) {
+    if (!root || root.nodeType !== 1) return;
     const textNodes = [];
-    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
-      acceptNode: (node) => (readableTextNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode: (node) => (readerTokenTextNode(node) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT),
     });
     let current = walker.nextNode();
     while (current) {
       textNodes.push(current);
       current = walker.nextNode();
     }
-
     for (const node of textNodes) {
       const runs = splitTextRuns(node.nodeValue || "");
       if (!runs.some((run) => run.isWord)) continue;
@@ -1186,11 +1279,308 @@ export function createArtifactSdk(
         span.className = "lavish-read-word";
         span.textContent = run.text;
         fragment.appendChild(span);
-        readWords.push({ text: run.text, startTime: null, endTime: null });
-        readWordSpans.push(span);
+        entry.words.push({ text: run.text, startTime: null, endTime: null });
+        entry.spans.push(span);
       }
       node.parentNode?.replaceChild(fragment, node);
     }
+  }
+
+  // Point the engine (readWords/readWordSpans) at a given object, tokenizing it on
+  // first use. Clears the previously-active object's highlight so only one object is
+  // ever lit. Returns the object entry (or null if it is gone).
+  function setActiveReadObject(id) {
+    if (activeReadObjectId === id) {
+      const same = readObjects.get(id);
+      if (same) {
+        tokenizeObject(same);
+        readWords = same.words;
+        readWordSpans = same.spans;
+      }
+      return same || null;
+    }
+    clearReadHighlight();
+    activeReadObjectId = id;
+    const entry = readObjects.get(id);
+    if (!entry) {
+      readWords = [];
+      readWordSpans = [];
+      return null;
+    }
+    tokenizeObject(entry);
+    readWords = entry.words;
+    readWordSpans = entry.spans;
+    readLastActive = -1;
+    return entry;
+  }
+
+  function ensureReadObjects() {
+    if (!readObjectsCollected) collectReadObjects();
+  }
+
+  // Chrome asked us to get object `id` ready: make it active, tokenize it, and hand
+  // back its plain reading-order text so the CHROME — which holds the key — calls
+  // ElevenLabs. We send only the derived text out and never receive the key in.
+  function prepareReadObject(id) {
+    ensureReadStyle();
+    ensureReadAudio();
+    ensureReadObjects();
+    let entry = readObjects.get(id);
+    if (!entry) {
+      collectReadObjects();
+      entry = readObjects.get(id);
+    }
+    if (!entry) {
+      postReadState("error", { objectId: id, error: "That section is no longer available." });
+      return;
+    }
+    setActiveReadObject(id);
+    const speech = buildSpeechText(entry.words);
+    if (!speech.trim()) {
+      postReadState("error", { objectId: id, error: "No readable text in this section." });
+      return;
+    }
+    parent.postMessage(
+      { type: "lavish:readReady", objectId: id, speechText: speech, wordCount: entry.words.length },
+      "*",
+    );
+  }
+
+  // Tokenize an object WITHOUT making it active, so the chrome can prefetch the next
+  // object's audio during Play-all (report §7) without disturbing the current one.
+  function resolveReadObjectText(id) {
+    ensureReadStyle();
+    ensureReadObjects();
+    const entry = readObjects.get(id);
+    if (!entry) return;
+    tokenizeObject(entry);
+    parent.postMessage(
+      { type: "lavish:readObjectText", objectId: id, speechText: buildSpeechText(entry.words), wordCount: entry.words.length },
+      "*",
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reader-mode hover overlay (report §5.2). One floating ▶ button and object
+  // outline, positioned in viewport coords from getBoundingClientRect() so nothing
+  // is injected into the article flow (no reflow, no export pollution). All nodes
+  // live in the SDK shadow root and are data-lavish-ui, so annotation, the layout
+  // audit, DOM snapshots, and export all skip them. The button only MESSAGES the
+  // chrome (lavish:readControl); it never touches the ElevenLabs key.
+  // ---------------------------------------------------------------------------
+
+  const READER_PLAY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13a1 1 0 0 0 1.5.87l11-6.5a1 1 0 0 0 0-1.74l-11-6.5A1 1 0 0 0 7 5.5z"/></svg>';
+  const READER_PAUSE_SVG =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1"/><rect x="13.5" y="5" width="4" height="14" rx="1"/></svg>';
+
+  /** @type {HTMLButtonElement | null} */
+  let readerButton = null;
+  /** @type {HTMLElement | null} */
+  let readerHoverOutline = null;
+  /** @type {HTMLElement | null} */
+  let readerPlayingOutline = null;
+  let readerRuntimeReady = false;
+  /** id of the object the hover affordance is currently anchored to. */
+  let readerHoverId = null;
+  let readerRepositionFrame = 0;
+  let readerCollectScheduled = false;
+
+  function ensureReaderRuntime() {
+    if (readerRuntimeReady) return;
+    readerRuntimeReady = true;
+    ensureReadStyle();
+    const root = ensureShadow();
+
+    const style = document.createElement("style");
+    style.setAttribute("data-lavish-ui", "reader-style");
+    style.textContent =
+      ".lavish-reader-btn{position:fixed;z-index:2147483647;width:26px;height:26px;display:flex;align-items:center;justify-content:center;border:0;border-radius:50%;background:rgba(168,85,247,.96);color:#fff;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,.4);padding:0}" +
+      ".lavish-reader-btn:hover{background:#a855f7}" +
+      ".lavish-reader-btn svg{width:13px;height:13px;display:block;fill:currentColor}" +
+      ".lavish-reader-outline{position:fixed;pointer-events:none;border-radius:6px;box-shadow:0 0 0 2px rgba(168,85,247,.4)}" +
+      ".lavish-reader-outline.lavish-reader-playing{box-shadow:0 0 0 2px rgba(168,85,247,.85)}";
+    root.appendChild(style);
+
+    readerPlayingOutline = document.createElement("div");
+    readerPlayingOutline.className = "lavish-reader-outline lavish-reader-playing";
+    readerPlayingOutline.setAttribute("data-lavish-ui", "reader-playing-outline");
+    readerPlayingOutline.style.display = "none";
+    root.appendChild(readerPlayingOutline);
+
+    readerHoverOutline = document.createElement("div");
+    readerHoverOutline.className = "lavish-reader-outline";
+    readerHoverOutline.setAttribute("data-lavish-ui", "reader-hover-outline");
+    readerHoverOutline.style.display = "none";
+    root.appendChild(readerHoverOutline);
+
+    readerButton = document.createElement("button");
+    readerButton.type = "button";
+    readerButton.className = "lavish-reader-btn";
+    readerButton.setAttribute("data-lavish-ui", "reader-play");
+    readerButton.setAttribute("aria-label", "Play this section aloud");
+    readerButton.innerHTML = READER_PLAY_SVG;
+    readerButton.style.display = "none";
+    readerButton.addEventListener("click", onReaderButtonClick);
+    root.appendChild(readerButton);
+
+    window.addEventListener("resize", scheduleReaderReposition, { passive: true });
+    window.addEventListener("scroll", scheduleReaderReposition, { passive: true, capture: true });
+  }
+
+  function onReaderButtonClick(event) {
+    event.preventDefault();
+    event.stopPropagation();
+    const id = readerHoverId;
+    if (!id) return;
+    const isActive = id === activeReadObjectId;
+    if (isActive && (readState === "playing" || readState === "loading")) {
+      parent.postMessage({ type: "lavish:readControl", action: "pause" }, "*");
+    } else {
+      parent.postMessage({ type: "lavish:readControl", action: "play", objectId: id }, "*");
+    }
+  }
+
+  function unionRectOf(roots) {
+    let left = Infinity;
+    let top = Infinity;
+    let right = -Infinity;
+    let bottom = -Infinity;
+    for (const el of roots || []) {
+      if (!el || !el.getBoundingClientRect) continue;
+      const rc = el.getBoundingClientRect();
+      if (rc.width === 0 && rc.height === 0) continue;
+      left = Math.min(left, rc.left);
+      top = Math.min(top, rc.top);
+      right = Math.max(right, rc.right);
+      bottom = Math.max(bottom, rc.bottom);
+    }
+    if (left === Infinity) return null;
+    return { left, top, right, bottom, width: right - left, height: bottom - top };
+  }
+
+  // The object whose subtree contains `el`, or null. Objects are disjoint
+  // (stop-at-first-unit), so the first containing root wins.
+  function objectIdAtPoint(el) {
+    if (!el || !el.nodeType) return null;
+    for (const obj of readObjectOrder) {
+      for (const root of obj.roots) {
+        if (root === el || (root.contains && root.contains(el))) return obj.id;
+      }
+    }
+    return null;
+  }
+
+  function positionOutline(outline, rect) {
+    if (!outline) return;
+    if (!rect) {
+      outline.style.display = "none";
+      return;
+    }
+    outline.style.display = "block";
+    outline.style.left = rect.left - 2 + "px";
+    outline.style.top = rect.top - 2 + "px";
+    outline.style.width = rect.width + 4 + "px";
+    outline.style.height = rect.height + 4 + "px";
+  }
+
+  function positionReaderButton(rect) {
+    if (!readerButton) return;
+    if (!rect) {
+      readerButton.style.display = "none";
+      return;
+    }
+    // Left gutter when there's room, else just inside the object's top-left.
+    const gutterLeft = rect.left - 32;
+    const left = gutterLeft >= 4 ? gutterLeft : Math.max(4, rect.left + 4);
+    const top = Math.max(4, Math.min(rect.top + 2, window.innerHeight - 30));
+    readerButton.style.display = "flex";
+    readerButton.style.left = left + "px";
+    readerButton.style.top = top + "px";
+  }
+
+  function showReaderAffordanceFor(id) {
+    if (!readMode) return;
+    ensureReaderRuntime();
+    readerHoverId = id;
+    refreshReaderAffordance();
+  }
+
+  function hideReaderAffordance() {
+    readerHoverId = null;
+    if (readerButton) readerButton.style.display = "none";
+    if (readerHoverOutline) readerHoverOutline.style.display = "none";
+    if (readerPlayingOutline && !(readState === "playing" || readState === "loading" || readState === "paused")) {
+      readerPlayingOutline.style.display = "none";
+    }
+  }
+
+  // Re-render the play button icon + both outlines from the current hover + playback
+  // state. Called on hover, on every read-state change, and on scroll/resize so the
+  // fixed overlay tracks the object as the page moves.
+  function refreshReaderAffordance() {
+    if (!readerRuntimeReady) return;
+    if (!readMode) {
+      if (readerButton) readerButton.style.display = "none";
+      if (readerHoverOutline) readerHoverOutline.style.display = "none";
+      if (readerPlayingOutline) readerPlayingOutline.style.display = "none";
+      return;
+    }
+
+    const playing = readState === "playing" || readState === "loading";
+    const activeEntry = activeReadObjectId ? readObjects.get(activeReadObjectId) : null;
+    if ((playing || readState === "paused") && activeEntry) {
+      positionOutline(readerPlayingOutline, unionRectOf(activeEntry.roots));
+    } else if (readerPlayingOutline) {
+      readerPlayingOutline.style.display = "none";
+    }
+
+    const hoverEntry = readerHoverId ? readObjects.get(readerHoverId) : null;
+    if (!hoverEntry) {
+      if (readerButton) readerButton.style.display = "none";
+      if (readerHoverOutline) readerHoverOutline.style.display = "none";
+      return;
+    }
+    const hoverRect = unionRectOf(hoverEntry.roots);
+    positionOutline(readerHoverOutline, hoverRect);
+    positionReaderButton(hoverRect);
+    if (readerButton) {
+      const isActive = readerHoverId === activeReadObjectId && playing;
+      readerButton.innerHTML = isActive ? READER_PAUSE_SVG : READER_PLAY_SVG;
+      readerButton.setAttribute("aria-label", isActive ? "Pause" : "Play this section aloud");
+    }
+  }
+
+  function scheduleReaderReposition() {
+    if (!readMode || readerRepositionFrame) return;
+    readerRepositionFrame = window.requestAnimationFrame(() => {
+      readerRepositionFrame = 0;
+      refreshReaderAffordance();
+    });
+  }
+
+  // (Re)collect objects a beat after entering Read mode / after a mutation, letting
+  // async renders (Mermaid, client JS) settle first.
+  function scheduleReaderCollect() {
+    if (readerCollectScheduled) return;
+    readerCollectScheduled = true;
+    const run = () => {
+      readerCollectScheduled = false;
+      if (!readMode && !readObjectsCollected) return;
+      collectReadObjects();
+      refreshReaderAffordance();
+    };
+    if (typeof window.requestAnimationFrame === "function") window.requestAnimationFrame(run);
+    else window.setTimeout(run, 50);
+  }
+
+  function handleReaderHover(target) {
+    if (isLavishUi(target)) return; // moving onto the play button/overlay keeps it
+    const id = objectIdAtPoint(target);
+    if (!id) {
+      hideReaderAffordance();
+      return;
+    }
+    showReaderAffordanceFor(id);
   }
 
   // Assign timing to a single word as the alignment stream completes it. Timed
@@ -1258,23 +1648,6 @@ export function createArtifactSdk(
     if (readAudio && readAudio.src && readAudio.src.startsWith("blob:")) URL.revokeObjectURL(readAudio.src);
   }
 
-  // Chrome asked us to get ready: tokenize the article and hand back the plain
-  // reading-order text (and word count) so the CHROME — which holds the key — can
-  // call ElevenLabs. We deliberately send only the derived text out, and never
-  // receive the key in. Reports an error state when there is nothing to read.
-  function prepareReading() {
-    ensureReadStyle();
-    ensureReadAudio();
-    tokenizeForReading();
-
-    const speech = buildSpeechText(readWords);
-    if (!speech.trim()) {
-      postReadState("error", { error: "No readable text found in this artifact." });
-      return;
-    }
-    parent.postMessage({ type: "lavish:readReady", speechText: speech, wordCount: readWords.length }, "*");
-  }
-
   // --- Progressive (gapless) streaming playback via MediaSource ---------------
   // The chrome streams from ElevenLabs (with the key) and forwards { audioBase64,
   // alignment } chunks. We append audio to a MediaSource so playback can start on
@@ -1318,10 +1691,15 @@ export function createArtifactSdk(
     if (readAudio) readAudio.removeAttribute("src");
   }
 
-  // Begin a fresh stream: reset word timings + highlight and wire up a MediaSource
-  // the chunks will feed. Playback starts once the first audio chunk lands.
-  function streamBeginReading() {
+  // Begin a fresh stream for `objectId`: point the engine at that object, reset word
+  // timings + highlight, and wire up a MediaSource the chunks will feed. Playback
+  // starts once the first audio chunk lands. streamBegin is authoritative for which
+  // object is active, so a Play-all warm start (streamed from the chrome's prefetch
+  // cache) targets the right object's spans without a prior prepare round-trip.
+  function streamBeginReading(objectId) {
+    ensureReadStyle();
     const audio = ensureReadAudio();
+    if (objectId) setActiveReadObject(objectId);
     teardownReadStream();
     clearReadHighlight();
     clearReadWordTimings();
@@ -1395,6 +1773,17 @@ export function createArtifactSdk(
     maybeEndReadStream();
   }
 
+  // Slice boundary in the >10k intra-block fallback (report §6): the chrome fetched
+  // one oversized object as several sequential ElevenLabs requests and concatenates
+  // their mp3 + alignment into this one stream. Flushing the consumer here emits the
+  // buffered last word of the finished slice at its correct reading-order index, so
+  // the next slice's first character starts a fresh word instead of merging into it.
+  // The consumer keeps its running word index, so no timings are lost or doubled.
+  function flushReadSlice() {
+    if (!readStreaming || !readAlignmentConsumer) return;
+    for (const assignment of readAlignmentConsumer.flush()) assignReadWordTiming(assignment);
+  }
+
   // Once the chrome has signalled end-of-stream and every queued chunk has been
   // appended, close the MediaSource so the audio gets a finite duration.
   function maybeEndReadStream() {
@@ -1461,7 +1850,9 @@ export function createArtifactSdk(
 
   window.addEventListener("message", (event) => {
     const msg = event.data || {};
-    if (msg.type === "lavish:setAnnotationMode") setAnnotationMode(msg.enabled);
+    // Back-compat: a plain annotate on/off toggle maps onto the mode group.
+    if (msg.type === "lavish:setAnnotationMode") setMode(msg.enabled ? "annotate" : "explore");
+    if (msg.type === "lavish:setMode") setMode(String(msg.mode || "explore"));
     if (msg.type === "lavish:requestSnapshot") {
       parent.postMessage({ type: "lavish:snapshot", snapshot: snapshot() }, "*");
     }
@@ -1471,9 +1862,13 @@ export function createArtifactSdk(
     if (msg.type === "lavish:read") {
       // The key never appears in any of these messages — the chrome does the
       // streaming ElevenLabs fetch and only ships audio + alignment chunks down.
-      if (msg.action === "prepare") prepareReading();
-      else if (msg.action === "streamBegin") streamBeginReading();
+      const objectId = msg.objectId ? String(msg.objectId) : "";
+      if (msg.action === "prepare") prepareReadObject(objectId);
+      else if (msg.action === "resolveText") resolveReadObjectText(objectId);
+      else if (msg.action === "listObjects") collectReadObjects();
+      else if (msg.action === "streamBegin") streamBeginReading(objectId || null);
       else if (msg.action === "streamChunk") streamChunkReading(String(msg.audioBase64 || ""), msg.alignment);
+      else if (msg.action === "streamSlice") flushReadSlice();
       else if (msg.action === "streamEnd") streamEndReading();
       else if (msg.action === "streamError") streamErrorReading(msg.error);
       else if (msg.action === "play") playReadAudio();
@@ -1500,6 +1895,10 @@ export function createArtifactSdk(
   document.addEventListener(
     "mouseover",
     (event) => {
+      if (readMode) {
+        handleReaderHover(event.target);
+        return;
+      }
       if (
         !annotationMode ||
         isLavishUi(event.target) ||
@@ -1581,6 +1980,11 @@ export function createArtifactSdk(
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", enhanceMermaid, { once: true });
   }
-  const mermaidObserver = new MutationObserver(() => scheduleMermaidEnhance());
+  const mermaidObserver = new MutationObserver(() => {
+    scheduleMermaidEnhance();
+    // Re-detect reader objects (and re-tokenize changed ones) when the article DOM
+    // changes, but ignore our own runtime nodes so word-wrapping never loops.
+    if (readObjectsCollected) scheduleReaderCollect();
+  });
   mermaidObserver.observe(document.documentElement, { childList: true, subtree: true });
 }
