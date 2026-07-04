@@ -134,6 +134,28 @@ test("a tiny repeated set (stat/badge strip) collapses into ONE unit", () => {
   assert.deepEqual(objects[0].roots, [strip]);
 });
 
+test("a pill/badge row of small repeated peers is ONE object, not one per pill", () => {
+  // A flex row blockifies each inline pill to display:block (as getComputedStyle
+  // reports in the browser), so the pills are block-ish children sharing a class.
+  const pill = (t) => el("span", { class: "pill", text: t, style: { display: "block" } });
+  const pills = el("div", { class: "pills", style: { display: "flex" } }, [pill("ENGINE"), pill("UI"), pill("WIRING")]);
+  assert.equal(isRepeatedPeerContainer(pills, styleOf), true);
+  assert.equal(isTinyRepeatedSet(pills, styleOf), true);
+
+  const objects = collectReaderObjects(el("div", {}, [pills]), styleOf);
+  assert.equal(objects.length, 1);
+  assert.deepEqual(objects[0].roots, [pills]);
+});
+
+test("a heading directly followed by a pill row merges into ONE object", () => {
+  const pill = (t) => el("span", { class: "tag", text: t, style: { display: "block" } });
+  const h2 = el("h2", { text: words(3) });
+  const pills = el("div", { class: "pills", style: { display: "flex" } }, [pill("a"), pill("b"), pill("c")]);
+  const objects = collectReaderObjects(el("div", {}, [h2, pills]), styleOf);
+  assert.equal(objects.length, 1);
+  assert.deepEqual(objects[0].roots, [h2, pills]);
+});
+
 test("a repeated-peer feed yields one unit PER card (box), not the wrapper", () => {
   const makeObs = () =>
     el("div", { class: "obs", style: { ...BOX } }, [

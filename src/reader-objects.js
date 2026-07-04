@@ -244,21 +244,26 @@ export function createReaderObjectDetection() {
   const ITEM_TAGS = new Set(["ARTICLE", "SECTION", "LI", "TR"]);
 
   // A child is "peer-like" (a candidate parallel unit) if it's a card, a structural
-  // item, or a classed non-prose block — but NOT a bare <p>/<span> of flowing text.
+  // item, or a classed non-prose element — including a classed inline badge/chip/pill
+  // (a <span>/<a>/<code> that a flex/grid row blockifies to display:block), but NOT a
+  // bare <p> of flowing prose. Recognizing blockified inline badges is what lets a
+  // pill/badge row collapse into one object instead of one object per pill (§3.3).
   function isPeerLike(el, styleOf) {
     if (isVisualBox(el, styleOf)) return true;
     if (ITEM_TAGS.has(tagOf(el))) return true;
-    return classTokens(el).length > 0 && tagOf(el) !== "P" && tagOf(el) !== "SPAN";
+    return classTokens(el).length > 0 && tagOf(el) !== "P";
   }
 
-  // The ≥2 structurally-parallel, non-trivial peers of a container, or [] if it isn't
-  // a repeated-peer container. Parallel = ≥2 share an item tag or a class token. A
-  // card grid, a feed, a section of articles. Semantic groups (ul/ol/dl/table) are
+  // The ≥2 structurally-parallel, non-empty peers of a container, or [] if it isn't a
+  // repeated-peer container. Parallel = ≥2 share an item tag or a class token. A card
+  // grid, a feed, a section of articles, a pill/badge row. The threshold is one word
+  // (not two) so a row of single-word badges still registers as a peer set and gets
+  // collapsed into one tiny-repeated unit. Semantic groups (ul/ol/dl/table) are
   // handled as whole units instead (§3.3), so they are never repeated-peer.
   function repeatedPeers(el, styleOf, opts) {
     if (isSemanticGroup(el)) return [];
     const peers = blockishChildren(el, styleOf, opts).filter(
-      (child) => isPeerLike(child, styleOf) && readerWordCount(child, styleOf, opts) >= 2,
+      (child) => isPeerLike(child, styleOf) && readerWordCount(child, styleOf, opts) >= 1,
     );
     if (peers.length < 2) return [];
 
