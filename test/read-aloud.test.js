@@ -6,6 +6,7 @@ import {
   createAlignmentConsumer,
   findActiveWordIndex,
   mapAlignmentToWordTimings,
+  splitSpeechForRequests,
   splitTextRuns,
 } from "../src/read-aloud.js";
 
@@ -191,6 +192,48 @@ test("findActiveWordIndex ignores untimed trailing words", () => {
   ];
   // Only the first two are timed; a time past them clamps to the last timed word.
   assert.equal(findActiveWordIndex(partial, 5), 1);
+});
+
+// --- splitSpeechForRequests --------------------------------------------------
+
+test("splitSpeechForRequests returns text as a single slice when under the limit", () => {
+  assert.deepEqual(splitSpeechForRequests("hello world", 10000), ["hello world"]);
+});
+
+test("splitSpeechForRequests returns [] for empty/whitespace input", () => {
+  assert.deepEqual(splitSpeechForRequests("", 10000), []);
+  assert.deepEqual(splitSpeechForRequests("   ", 10000), []);
+});
+
+test("splitSpeechForRequests splits an oversized block into under-limit slices", () => {
+  const sentence = "This is a sentence. ";
+  const text = sentence.repeat(60).trim(); // 60 sentences, well over a small limit
+  const slices = splitSpeechForRequests(text, 100);
+  assert.ok(slices.length > 1, "should split into multiple slices");
+  for (const slice of slices) assert.ok(slice.length <= 100, `slice too long: ${slice.length}`);
+});
+
+test("splitSpeechForRequests never splits a word across slices", () => {
+  const words = Array.from({ length: 500 }, (_, i) => `word${i}`).join(" ");
+  const slices = splitSpeechForRequests(words, 120);
+  // Rejoining slices with single spaces must reproduce the original word list 1:1.
+  assert.equal(slices.join(" ").split(/\s+/).join(" "), words);
+  for (const slice of slices) assert.ok(!/\s{2,}/.test(slice) && slice === slice.trim());
+});
+
+test("splitSpeechForRequests prefers sentence boundaries", () => {
+  const text = "Alpha beta gamma delta. Epsilon zeta eta theta. Iota kappa lambda mu.";
+  const slices = splitSpeechForRequests(text, 30);
+  // Each non-final slice should end at a sentence terminator when one fits.
+  assert.ok(slices.length >= 2);
+  assert.match(slices[0], /[.!?]$/);
+});
+
+test("splitSpeechForRequests hard-splits a single token longer than the limit", () => {
+  const giant = "x".repeat(50);
+  const slices = splitSpeechForRequests(giant, 20);
+  assert.ok(slices.length >= 3);
+  for (const slice of slices) assert.ok(slice.length <= 20);
 });
 
 // Build a synthetic ElevenLabs alignment for `text`: one time unit per character,

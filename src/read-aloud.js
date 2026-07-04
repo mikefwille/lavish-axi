@@ -137,6 +137,52 @@ export function mapAlignmentToWordTimings(alignment, wordCount) {
   return timings;
 }
 
+// Split one oversized block's speech text into ordered sub-request slices that
+// each fit under ElevenLabs' per-request character ceiling (report §6). This is
+// the ONLY place intra-block chunking is ever forced, and only for a single block
+// whose own text exceeds `maxChars` (~10k) — the common per-object path always
+// sends one request. Each slice is a whole-word, whole-sentence-where-possible
+// prefix: we prefer to break right after a sentence terminator (`.`/`!`/`?`
+// followed by whitespace), fall back to the last whitespace boundary before the
+// limit, and only hard-split mid-word when a single "word" is itself longer than
+// the limit (pathological). Slices never share a word, so concatenating their
+// returned character alignments — flushing the word accumulator at each slice
+// boundary — reproduces the block's word list 1:1 (see the SDK's slice-boundary
+// flush). `text` is the single-space-joined speech string from `buildSpeechText`.
+/**
+ * @param {string} text
+ * @param {number} maxChars
+ * @returns {string[]}
+ */
+export function splitSpeechForRequests(text, maxChars = 10000) {
+  const source = text == null ? "" : String(text);
+  const limit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 10000;
+  if (source.length <= limit) return source.trim() ? [source.trim()] : [];
+
+  /** @type {string[]} */
+  const slices = [];
+  let rest = source;
+  while (rest.length > limit) {
+    const window = rest.slice(0, limit + 1);
+    // Prefer a sentence boundary: the last terminator that is followed by
+    // whitespace within the window (so we cut between sentences, not mid-word).
+    let cut = -1;
+    const sentenceRe = /[.!?…]["')\]]?\s/g;
+    let match;
+    while ((match = sentenceRe.exec(window)) !== null) cut = match.index + match[0].length - 1;
+    // Fall back to the last whitespace run before the limit.
+    if (cut <= 0) cut = window.slice(0, limit).lastIndexOf(" ");
+    // Pathological single token longer than the limit: hard-split at the limit.
+    if (cut <= 0) cut = limit;
+    const head = rest.slice(0, cut).trim();
+    if (head) slices.push(head);
+    rest = rest.slice(cut).replace(/^\s+/, "");
+  }
+  const tail = rest.trim();
+  if (tail) slices.push(tail);
+  return slices;
+}
+
 // Find the word that should be highlighted at playback time `t`. Assumes the
 // words carry ascending, non-overlapping [startTime, endTime] ranges (as
 // ElevenLabs alignment produces). Untimed trailing words (startTime === null) are
