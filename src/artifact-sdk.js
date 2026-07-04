@@ -1393,6 +1393,10 @@ export function createArtifactSdk(
   let readerHoverId = null;
   let readerRepositionFrame = 0;
   let readerCollectScheduled = false;
+  // Grace timer so the pointer can travel from the object across the gutter to the
+  // (out-of-object) play button without the button vanishing mid-trip.
+  let readerHideTimer = 0;
+  const READER_HIDE_GRACE_MS = 260;
 
   function ensureReaderRuntime() {
     if (readerRuntimeReady) return;
@@ -1430,6 +1434,12 @@ export function createArtifactSdk(
     readerButton.innerHTML = READER_PLAY_SVG;
     readerButton.style.display = "none";
     readerButton.addEventListener("click", onReaderButtonClick);
+    // Keep the button alive while the pointer is on it, and re-arm the grace hide
+    // when the pointer leaves it (these fire inside the shadow root regardless of
+    // the document-level hover handler, so the button is never yanked out from
+    // under the cursor).
+    readerButton.addEventListener("mouseenter", cancelReaderHide);
+    readerButton.addEventListener("mouseleave", scheduleReaderHide);
     root.appendChild(readerButton);
 
     window.addEventListener("resize", scheduleReaderReposition, { passive: true });
@@ -1492,16 +1502,20 @@ export function createArtifactSdk(
     outline.style.height = rect.height + 4 + "px";
   }
 
+  const READER_BTN_SIZE = 26;
+
   function positionReaderButton(rect) {
     if (!readerButton) return;
     if (!rect) {
       readerButton.style.display = "none";
       return;
     }
-    // Left gutter when there's room, else just inside the object's top-left.
-    const gutterLeft = rect.left - 32;
+    // Sit in the left gutter but OVERLAP the object's left edge by a few px, so the
+    // button is contiguous with the object's hover area (no dead gap to cross). When
+    // the gutter has no room, tuck it just inside the object's top-left instead.
+    const gutterLeft = rect.left - (READER_BTN_SIZE - 6);
     const left = gutterLeft >= 4 ? gutterLeft : Math.max(4, rect.left + 4);
-    const top = Math.max(4, Math.min(rect.top + 2, window.innerHeight - 30));
+    const top = Math.max(4, Math.min(rect.top + 2, window.innerHeight - READER_BTN_SIZE - 4));
     readerButton.style.display = "flex";
     readerButton.style.left = left + "px";
     readerButton.style.top = top + "px";
@@ -1509,12 +1523,31 @@ export function createArtifactSdk(
 
   function showReaderAffordanceFor(id) {
     if (!readMode) return;
+    cancelReaderHide();
     ensureReaderRuntime();
     readerHoverId = id;
     refreshReaderAffordance();
   }
 
+  function cancelReaderHide() {
+    if (readerHideTimer) {
+      window.clearTimeout(readerHideTimer);
+      readerHideTimer = 0;
+    }
+  }
+
+  // Hide after a short grace period rather than immediately, so a pointer leaving
+  // the object toward the (gutter) play button doesn't lose the button in transit.
+  function scheduleReaderHide() {
+    if (readerHideTimer || !readerHoverId) return;
+    readerHideTimer = window.setTimeout(() => {
+      readerHideTimer = 0;
+      hideReaderAffordance();
+    }, READER_HIDE_GRACE_MS);
+  }
+
   function hideReaderAffordance() {
+    cancelReaderHide();
     readerHoverId = null;
     if (readerButton) readerButton.style.display = "none";
     if (readerHoverOutline) readerHoverOutline.style.display = "none";
@@ -1583,10 +1616,16 @@ export function createArtifactSdk(
   }
 
   function handleReaderHover(target) {
-    if (isLavishUi(target)) return; // moving onto the play button/overlay keeps it
+    // Over the play button/overlay (retargeted to the shadow host): keep it shown.
+    if (isLavishUi(target)) {
+      cancelReaderHide();
+      return;
+    }
     const id = objectIdAtPoint(target);
     if (!id) {
-      hideReaderAffordance();
+      // Over non-object space (e.g. the gutter between object and button): don't
+      // hide immediately — give the pointer time to reach the button.
+      scheduleReaderHide();
       return;
     }
     showReaderAffordanceFor(id);
