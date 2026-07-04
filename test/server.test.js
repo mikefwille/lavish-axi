@@ -113,10 +113,14 @@ test("chrome sandbox does not grant modal prompts", () => {
   assert.doesNotMatch(html, /sandbox="[^"]*allow-modals/);
 });
 
-test("chrome exposes a read-aloud play/pause control and settings in the top bar", () => {
+test("chrome exposes reader-mode controls (Read switch, Play all, settings) in the top bar", () => {
   const html = createChromeHtml({ key: "abc", file: "/tmp/artifact.html" });
 
-  assert.match(html, /id="readToggle"/);
+  // The whole-document "Read aloud" toggle is retired in favor of a Read mode
+  // switch + a Play-all sequencer; the voice/key settings menu stays.
+  assert.doesNotMatch(html, /id="readToggle"/);
+  assert.match(html, /id="readModeSwitch"/);
+  assert.match(html, /id="playAllButton"/);
   assert.match(html, /id="readSettingsButton"/);
   assert.match(html, /id="readVoice"/);
   assert.match(html, /id="readApiKey"/);
@@ -174,6 +178,36 @@ test("artifact SDK streams gaplessly via MediaSource and keeps the key out of th
   // The key + ElevenLabs fetch live entirely in the chrome.
   assert.doesNotMatch(js, /xi-api-key/);
   assert.doesNotMatch(js, /api\.elevenlabs\.io/);
+});
+
+test("artifact SDK ships reader-mode object detection and per-object read protocol", () => {
+  const js = createSdkJs("abc");
+
+  // The whole detector is serialized as one self-contained factory and invoked.
+  assert.match(js, /const createReaderObjectDetection=/);
+  assert.match(js, /const readerObjectHelpers=createReaderObjectDetection\(\)/);
+  // Per-object registry + Read mode wiring, not the retired whole-doc tokenizer.
+  assert.match(js, /collectReaderObjects/);
+  assert.match(js, /function prepareReadObject/);
+  assert.match(js, /function setMode/);
+  assert.match(js, /lavish:readObjects/);
+  assert.match(js, /lavish:readControl/);
+  assert.doesNotMatch(js, /function tokenizeForReading/);
+});
+
+test("chrome client drives per-object read + Play-all over the extended protocol", async () => {
+  const source = await chromeClientSource();
+
+  assert.match(source, /action:\s*["']prepare["'],\s*objectId/);
+  assert.match(source, /action:\s*["']resolveText["']/);
+  assert.match(source, /action:\s*["']streamSlice["']/);
+  assert.match(source, /lavish:readObjects/);
+  assert.match(source, /lavish:readObjectText/);
+  assert.match(source, /lavish:readControl/);
+  assert.match(source, /function startPlayAll/);
+  assert.match(source, /function prefetchNextObject/);
+  // The retired whole-document toggle is gone.
+  assert.doesNotMatch(source, /function toggleRead\b/);
 });
 
 test("read-aloud word wrapping is runtime-only and never persisted to the artifact", async () => {

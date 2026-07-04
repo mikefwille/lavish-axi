@@ -1138,7 +1138,10 @@ export function createArtifactSdk(
 
   function postReadState(state, extra) {
     readState = state;
-    parent.postMessage(Object.assign({ type: "lavish:readState", state, objectId: activeReadObjectId }, extra || {}), "*");
+    parent.postMessage(
+      Object.assign({ type: "lavish:readState", state, objectId: activeReadObjectId }, extra || {}),
+      "*",
+    );
     refreshReaderAffordance();
   }
 
@@ -1355,7 +1358,12 @@ export function createArtifactSdk(
     if (!entry) return;
     tokenizeObject(entry);
     parent.postMessage(
-      { type: "lavish:readObjectText", objectId: id, speechText: buildSpeechText(entry.words), wordCount: entry.words.length },
+      {
+        type: "lavish:readObjectText",
+        objectId: id,
+        speechText: buildSpeechText(entry.words),
+        wordCount: entry.words.length,
+      },
       "*",
     );
   }
@@ -1369,7 +1377,8 @@ export function createArtifactSdk(
   // chrome (lavish:readControl); it never touches the ElevenLabs key.
   // ---------------------------------------------------------------------------
 
-  const READER_PLAY_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13a1 1 0 0 0 1.5.87l11-6.5a1 1 0 0 0 0-1.74l-11-6.5A1 1 0 0 0 7 5.5z"/></svg>';
+  const READER_PLAY_SVG =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5.5v13a1 1 0 0 0 1.5.87l11-6.5a1 1 0 0 0 0-1.74l-11-6.5A1 1 0 0 0 7 5.5z"/></svg>';
   const READER_PAUSE_SVG =
     '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1"/><rect x="13.5" y="5" width="4" height="14" rx="1"/></svg>';
 

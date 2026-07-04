@@ -215,11 +215,22 @@ body.lavish {
   left: 16px;
   background: var(--accent-ink);
 }
+.mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+}
 .read-controls {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
+}
+.read-toggle[data-state="playing"],
+.read-toggle[data-state="loading"] {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 .read-toggle {
   display: inline-flex;

@@ -50,7 +50,8 @@ const layoutGateCopy = /** @type {HTMLParagraphElement} */ (document.getElementB
 const layoutGateAction = /** @type {HTMLButtonElement} */ (document.getElementById("layoutGateAction"));
 const layoutIssueBanner = /** @type {HTMLDivElement} */ (document.getElementById("layoutIssueBanner"));
 const sendHint = /** @type {HTMLSpanElement} */ (document.getElementById("sendHint"));
-const readToggle = /** @type {HTMLButtonElement} */ (document.getElementById("readToggle"));
+const playAllButton = /** @type {HTMLButtonElement} */ (document.getElementById("playAllButton"));
+const readModeSwitch = /** @type {HTMLButtonElement} */ (document.getElementById("readModeSwitch"));
 const readLabel = /** @type {HTMLSpanElement} */ (document.getElementById("readLabel"));
 const readSettingsWrap = /** @type {HTMLDivElement} */ (document.getElementById("readSettingsWrap"));
 const readSettingsButton = /** @type {HTMLButtonElement} */ (document.getElementById("readSettingsButton"));
@@ -66,18 +67,39 @@ const readApiKeyStorageKey = "lavish-axi:read:apiKey";
 const readVoiceStorageKey = "lavish-axi:read:voice";
 const readTtsModel = "eleven_multilingual_v2";
 const readOutputFormat = "mp3_44100_128";
+// ElevenLabs per-request character ceiling — the only place a single object is
+// split into several sub-requests (report §6). Mirrors READER_HARD_MAX_CHARS.
+const readHardMaxChars = 10000;
+const readCacheLimit = 6;
 let readState = "idle";
-// True while the user is waiting on a play they just requested; consumed when the
-// SDK reports the article's reading-order text back via lavish:readReady.
-let readPendingPlay = false;
-// Identity (voice + article text) of the audio the SDK currently holds, so an
-// unchanged replay resumes instead of re-hitting ElevenLabs.
+// Reader mode: per-object play buttons + a Play-all sequencer replace the retired
+// whole-document toggle. The chrome still owns the key and the ElevenLabs fetch.
+let readModeOn = false;
+// Ordered object list reported by the SDK (for Play-all + prefetch).
+/** @type {{ id: string, wordCount: number }[]} */
+let readObjectOrder = [];
+// id of the object whose audio the SDK's single audio element currently holds.
+let readActiveObjectId = "";
+// objectId we are awaiting a lavish:readReady for after posting a play `prepare`.
+let readPlayPendingId = "";
+// Identity (voice + object text) of the audio the SDK currently holds, so an
+// unchanged replay of the active object resumes instead of re-hitting ElevenLabs.
 let readLoadedSignature = "";
 // True while a streaming fetch is in flight, so a mid-stream pause can resume the
 // already-buffered audio instead of kicking off (and re-charging) a new stream.
 let readStreamActive = false;
 /** @type {AbortController | null} */
 let readFetchAbort = null;
+/** @type {AbortController | null} */
+let readPrefetchAbort = null;
+// Per-object audio cache: replays and Play-all warm starts stream from here instead
+// of re-charging ElevenLabs. Bounded LRU by insertion order.
+/** @type {Map<string, { signature: string, chunks: { audio_base64: string, alignment: unknown }[], done: boolean }>} */
+const readAudioCache = new Map();
+// Play-all sequencer state.
+let readPlayAll = false;
+let readPlayAllIndex = 0;
+let readPlayAllPending = false;
 
 const queued = loadQueuedPrompts();
 let annotation = true;
@@ -526,13 +548,17 @@ function markSessionEnded() {
   if (presenceBanner) presenceBanner.hidden = true;
   layoutGateManuallyBypassed = true;
   revealLayoutGate();
-  postToFrame({ type: "lavish:setAnnotationMode", enabled: false });
+  if (readModeSwitch) readModeSwitch.disabled = true;
+  postToFrame({ type: "lavish:setMode", mode: "explore" });
   postToFrame({ type: "lavish:read", action: "stop" });
   if (readFetchAbort) readFetchAbort.abort();
-  readPendingPlay = false;
+  if (readPrefetchAbort) readPrefetchAbort.abort();
+  stopPlayAll();
+  readPlayPendingId = "";
+  readActiveObjectId = "";
   readStreamActive = false;
   readLoadedSignature = "";
-  if (readToggle) readToggle.disabled = true;
+  if (playAllButton) playAllButton.disabled = true;
   if (readSettingsButton) readSettingsButton.disabled = true;
   readState = "idle";
   updateReadUi("idle");
@@ -758,129 +784,188 @@ function setReadStatus(text, kind) {
 }
 
 const readLabels = {
-  idle: "Read aloud",
+  idle: "Play all",
   loading: "Loading...",
   playing: "Pause",
   paused: "Resume",
-  ended: "Read aloud",
-  error: "Read aloud",
+  ended: "Play all",
+  error: "Play all",
 };
 
 function updateReadUi(state, error) {
-  if (!readToggle) return;
-  readToggle.dataset.state = state;
-  const active = state === "playing" || state === "loading";
-  readToggle.setAttribute("aria-pressed", String(active));
-  if (readLabel) readLabel.textContent = readLabels[state] || "Read aloud";
+  if (!playAllButton) return;
+  playAllButton.dataset.state = state;
+  if (readLabel) readLabel.textContent = readLabels[state] || "Play all";
   if (state === "error" && error) setReadStatus(String(error), "error");
   else if (state === "loading") setReadStatus("Generating audio...");
   else if (state === "playing" || state === "paused" || state === "idle") setReadStatus("");
 }
 
-function toggleRead() {
-  if (ended || !readToggle) return;
-  if (readState === "playing") {
-    postToFrame({ type: "lavish:read", action: "pause" });
-    return;
-  }
-  if (readState === "loading") return;
+function currentChromeMode() {
+  return readModeOn ? "read" : annotation ? "annotate" : "explore";
+}
 
-  // Resume a paused clip (fully loaded, or still streaming) without re-fetching —
-  // so pausing and resuming never re-hits (or re-charges) ElevenLabs.
-  if (readState === "paused" && (readStreamActive || readLoadedSignature)) {
-    postToFrame({ type: "lavish:read", action: "play" });
-    return;
-  }
+// The three top-bar modes are mutually exclusive: Annotate and Read cannot both be
+// on. The chrome owns which is active and tells the SDK via lavish:setMode.
+function setChromeMode(mode) {
+  const next = mode === "annotate" ? "annotate" : mode === "read" ? "read" : "explore";
+  annotation = next === "annotate";
+  readModeOn = next === "read";
+  annotationSwitch.setAttribute("aria-pressed", String(annotation));
+  if (readModeSwitch) readModeSwitch.setAttribute("aria-pressed", String(readModeOn));
+  postToFrame({ type: "lavish:setMode", mode: next });
 
-  if (!getReadApiKey()) {
-    closeMenus();
-    setMenuOpen(readSettingsButton, readMenu, true);
-    setReadStatus("Add your ElevenLabs API key to start.", "error");
-    readApiKey?.focus();
-    return;
+  if (readModeOn) {
+    // Ask the SDK to detect the artifact's objects so Play-all + prefetch have a list.
+    postToFrame({ type: "lavish:read", action: "listObjects" });
+  } else {
+    // Leaving Read mode stops any per-object playback and prefetch.
+    stopPlayAll();
+    postToFrame({ type: "lavish:read", action: "stop" });
+    if (readFetchAbort) readFetchAbort.abort();
+    if (readPrefetchAbort) readPrefetchAbort.abort();
+    readStreamActive = false;
+    readActiveObjectId = "";
+    readLoadedSignature = "";
+    readPlayPendingId = "";
+    if (readState !== "idle") {
+      readState = "idle";
+      updateReadUi("idle");
+    }
   }
+}
 
-  // Ask the SDK to tokenize and report the article text; we decide resume vs
-  // fetch once it answers with lavish:readReady. The key stays here.
-  readPendingPlay = true;
-  updateReadUi("loading");
-  postToFrame({ type: "lavish:read", action: "prepare" });
+function openReadSettingsForKey() {
+  closeMenus();
+  setMenuOpen(readSettingsButton, readMenu, true);
+  setReadStatus("Add your ElevenLabs API key to start.", "error");
+  readApiKey?.focus();
 }
 
 function readSignatureFor(speechText) {
   return JSON.stringify([getReadVoiceId(), speechText]);
 }
 
-// The SDK reported the article's reading-order text. If it matches audio the SDK
-// already holds, resume; otherwise stream fresh audio from ElevenLabs (with the
-// key, which never leaves the chrome) and forward only audio + alignment chunks
-// down as they arrive, so playback starts on the first chunk.
-async function onReadReady(speechText, wordCount) {
-  if (!readPendingPlay) return;
-  readPendingPlay = false;
+// LRU cache of per-object audio so replays and Play-all warm starts stream from
+// memory instead of re-charging ElevenLabs (report §7).
+function rememberReadCache(id, entry) {
+  readAudioCache.delete(id);
+  readAudioCache.set(id, entry);
+  while (readAudioCache.size > readCacheLimit) {
+    const oldest = readAudioCache.keys().next().value;
+    if (oldest === undefined || oldest === readActiveObjectId) break;
+    readAudioCache.delete(oldest);
+  }
+}
 
-  const signature = readSignatureFor(speechText);
-  if (signature === readLoadedSignature) {
+function touchReadCache(id) {
+  const entry = readAudioCache.get(id);
+  if (entry) {
+    readAudioCache.delete(id);
+    readAudioCache.set(id, entry);
+  }
+}
+
+// User asked to play object `id` (via a hover play button or the Play-all
+// sequencer). Resume it in place if it's the paused active object; otherwise ask
+// the SDK to tokenize it and report its text, and we decide resume vs stream on
+// lavish:readReady. The key stays in the chrome.
+function playObject(id) {
+  if (ended || !id) return;
+  if (!getReadApiKey()) {
+    openReadSettingsForKey();
+    return;
+  }
+  if (id === readActiveObjectId && readState === "paused" && (readStreamActive || readLoadedSignature)) {
     postToFrame({ type: "lavish:read", action: "play" });
     return;
   }
+  if (id === readActiveObjectId && (readState === "playing" || readState === "loading")) return;
 
-  const apiKey = getReadApiKey();
-  if (!apiKey) {
+  readPlayPendingId = id;
+  updateReadUi("loading");
+  postToFrame({ type: "lavish:read", action: "prepare", objectId: id });
+}
+
+// The SDK reported an object's reading-order text in response to our play `prepare`.
+// Resume if the SDK already holds this object's audio; otherwise stream it.
+async function onReadReady(objectId, speechText, wordCount) {
+  if (readPlayPendingId !== objectId) return; // stale / superseded
+  readPlayPendingId = "";
+
+  const signature = readSignatureFor(speechText);
+  if (objectId === readActiveObjectId && signature === readLoadedSignature) {
+    postToFrame({ type: "lavish:read", action: "play" });
+    return;
+  }
+  await deliverObjectStream(objectId, speechText, wordCount, signature);
+  if (readPlayAll) prefetchNextObject();
+}
+
+// Stream object `objectId`'s audio to the SDK: warm-start from the cache when we
+// have it, else fetch from ElevenLabs (splitting a >10k object into sub-requests),
+// forwarding only audio + alignment down and caching single-request objects.
+async function deliverObjectStream(objectId, speechText, wordCount, signature) {
+  if (!getReadApiKey()) {
     updateReadUi("error", "Add your ElevenLabs API key to start.");
     return;
   }
   if (!speechText || !speechText.trim() || !wordCount) {
-    updateReadUi("error", "No readable text found in this artifact.");
+    updateReadUi("error", "No readable text found in this section.");
+    return;
+  }
+
+  const cached = readAudioCache.get(objectId);
+  if (cached && cached.done && cached.signature === signature) {
+    readActiveObjectId = objectId;
+    readLoadedSignature = signature;
+    updateReadUi("loading");
+    postToFrame({ type: "lavish:read", action: "streamBegin", objectId });
+    for (const chunk of cached.chunks) {
+      postToFrame({
+        type: "lavish:read",
+        action: "streamChunk",
+        audioBase64: chunk.audio_base64,
+        alignment: chunk.alignment,
+      });
+    }
+    postToFrame({ type: "lavish:read", action: "streamEnd" });
+    touchReadCache(objectId);
     return;
   }
 
   if (readFetchAbort) readFetchAbort.abort();
   const controller = new AbortController();
   readFetchAbort = controller;
+  readActiveObjectId = objectId;
   readLoadedSignature = "";
   readStreamActive = true;
+  // Oversized objects go out as several sub-requests and are not cached (rare path).
+  const cacheable = speechText.length <= readHardMaxChars;
+  const entry = cacheable ? { signature, chunks: [], done: false } : null;
+  if (entry) rememberReadCache(objectId, entry);
   updateReadUi("loading");
-  postToFrame({ type: "lavish:read", action: "streamBegin" });
+  postToFrame({ type: "lavish:read", action: "streamBegin", objectId });
 
   try {
-    const response = await fetch(
-      "https://api.elevenlabs.io/v1/text-to-speech/" +
-        encodeURIComponent(getReadVoiceId()) +
-        "/stream/with-timestamps?output_format=" +
-        readOutputFormat,
-      {
-        method: "POST",
-        headers: { "xi-api-key": apiKey, "content-type": "application/json", accept: "text/event-stream" },
-        body: JSON.stringify({ text: speechText, model_id: readTtsModel }),
-        signal: controller.signal,
-      },
-    );
-    if (!response.ok) {
-      let detail = "HTTP " + response.status;
-      try {
-        const errorBody = await response.json();
-        detail = errorBody?.detail?.message || errorBody?.detail || errorBody?.message || detail;
-      } catch {
-        // Keep the HTTP status fallback if the error body is not JSON.
-      }
-      throw new Error(String(detail));
-    }
-    await readElevenLabsStream(response, controller.signal, (chunk) => {
+    await streamElevenLabsForObject(speechText, controller.signal, (chunk) => {
       if (controller.signal.aborted) return;
+      if (entry) entry.chunks.push({ audio_base64: chunk.audio_base64, alignment: chunk.alignment });
       // Only audio + alignment cross into the artifact frame — never the key.
       postToFrame({
         type: "lavish:read",
         action: "streamChunk",
         audioBase64: chunk.audio_base64,
-        alignment: chunk.alignment || chunk.normalized_alignment,
+        alignment: chunk.alignment,
       });
     });
     if (controller.signal.aborted) return;
     postToFrame({ type: "lavish:read", action: "streamEnd" });
+    if (entry) entry.done = true;
     readLoadedSignature = signature;
   } catch (error) {
     if (error instanceof Error && error.name === "AbortError") return;
+    readAudioCache.delete(objectId);
     readLoadedSignature = "";
     const message = error instanceof Error ? error.message : String(error);
     postToFrame({ type: "lavish:read", action: "streamError", error: message });
@@ -888,6 +973,195 @@ async function onReadReady(speechText, wordCount) {
   } finally {
     if (readFetchAbort === controller) readFetchAbort = null;
     readStreamActive = false;
+  }
+}
+
+// Mirror of read-aloud.js `splitSpeechForRequests` (the chrome script is served
+// standalone and can't import it): split one oversized object's speech into
+// whole-word, sentence-preferring sub-request slices under `maxChars`.
+function splitSpeechForRequestsLocal(text, maxChars) {
+  const source = text == null ? "" : String(text);
+  const limit = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 10000;
+  if (source.length <= limit) return source.trim() ? [source.trim()] : [];
+  const slices = [];
+  let rest = source;
+  while (rest.length > limit) {
+    const window = rest.slice(0, limit + 1);
+    let cut = -1;
+    const sentenceRe = /[.!?…]["')\]]?\s/g;
+    let match;
+    while ((match = sentenceRe.exec(window)) !== null) cut = match.index + match[0].length - 1;
+    if (cut <= 0) cut = window.slice(0, limit).lastIndexOf(" ");
+    if (cut <= 0) cut = limit;
+    const head = rest.slice(0, cut).trim();
+    if (head) slices.push(head);
+    rest = rest.slice(cut).replace(/^\s+/, "");
+  }
+  const tail = rest.trim();
+  if (tail) slices.push(tail);
+  return slices;
+}
+
+// Shift an alignment's character times by `offset` seconds so a later sub-request's
+// audio (appended after prior slices) highlights at the right absolute time.
+function shiftAlignment(alignment, offset) {
+  if (!offset || !alignment) return alignment;
+  const shift = (arr) => (Array.isArray(arr) ? arr.map((t) => t + offset) : arr);
+  return {
+    ...alignment,
+    character_start_times_seconds: shift(alignment.character_start_times_seconds),
+    character_end_times_seconds: shift(alignment.character_end_times_seconds),
+  };
+}
+
+// Fetch + stream one object's audio. A normal object is one request; an object over
+// the 10k ceiling becomes several sequential sub-requests concatenated gaplessly,
+// with a slice-boundary flush and a running time offset so the words stay in sync.
+async function streamElevenLabsForObject(speechText, signal, onChunk) {
+  const slices = splitSpeechForRequestsLocal(speechText, readHardMaxChars);
+  if (slices.length <= 1) {
+    await streamOneElevenLabsRequest(slices[0] || speechText, signal, (raw) => {
+      onChunk({ audio_base64: raw.audio_base64, alignment: raw.alignment || raw.normalized_alignment });
+    });
+    return;
+  }
+  let timeOffset = 0;
+  for (let i = 0; i < slices.length; i++) {
+    let sliceMaxEnd = 0;
+    await streamOneElevenLabsRequest(slices[i], signal, (raw) => {
+      const alignment = raw.alignment || raw.normalized_alignment;
+      if (alignment && Array.isArray(alignment.character_end_times_seconds)) {
+        for (const t of alignment.character_end_times_seconds) if (t > sliceMaxEnd) sliceMaxEnd = t;
+      }
+      onChunk({ audio_base64: raw.audio_base64, alignment: shiftAlignment(alignment, timeOffset) });
+    });
+    if (signal.aborted) return;
+    if (i < slices.length - 1) {
+      postToFrame({ type: "lavish:read", action: "streamSlice" });
+      timeOffset += sliceMaxEnd;
+    }
+  }
+}
+
+async function streamOneElevenLabsRequest(text, signal, onChunk) {
+  const apiKey = getReadApiKey();
+  const response = await fetch(
+    "https://api.elevenlabs.io/v1/text-to-speech/" +
+      encodeURIComponent(getReadVoiceId()) +
+      "/stream/with-timestamps?output_format=" +
+      readOutputFormat,
+    {
+      method: "POST",
+      headers: { "xi-api-key": apiKey, "content-type": "application/json", accept: "text/event-stream" },
+      body: JSON.stringify({ text, model_id: readTtsModel }),
+      signal,
+    },
+  );
+  if (!response.ok) {
+    let detail = "HTTP " + response.status;
+    try {
+      const errorBody = await response.json();
+      detail = errorBody?.detail?.message || errorBody?.detail || errorBody?.message || detail;
+    } catch {
+      // Keep the HTTP status fallback if the error body is not JSON.
+    }
+    throw new Error(String(detail));
+  }
+  await readElevenLabsStream(response, signal, onChunk);
+}
+
+// --- Play all + prefetch -----------------------------------------------------
+
+function onPlayAllClick() {
+  if (ended) return;
+  if (readState === "playing" || readState === "loading") {
+    postToFrame({ type: "lavish:read", action: "pause" });
+    return;
+  }
+  if (readState === "paused" && readActiveObjectId && (readStreamActive || readLoadedSignature)) {
+    postToFrame({ type: "lavish:read", action: "play" });
+    return;
+  }
+  startPlayAll(0);
+}
+
+function startPlayAll(fromIndex) {
+  if (ended) return;
+  if (!getReadApiKey()) {
+    openReadSettingsForKey();
+    return;
+  }
+  if (!readModeOn) setChromeMode("read");
+  if (!readObjectOrder.length) {
+    // The object list hasn't arrived yet; request it and start when it does.
+    readPlayAllPending = true;
+    postToFrame({ type: "lavish:read", action: "listObjects" });
+    return;
+  }
+  readPlayAll = true;
+  playObjectAtIndex(Math.max(0, fromIndex || 0));
+}
+
+function playObjectAtIndex(index) {
+  const obj = readObjectOrder[index];
+  if (!obj) {
+    stopPlayAll();
+    return;
+  }
+  readPlayAllIndex = index;
+  playObject(obj.id);
+}
+
+function stopPlayAll() {
+  readPlayAll = false;
+  readPlayAllPending = false;
+  if (readPrefetchAbort) readPrefetchAbort.abort();
+}
+
+// When the active object finishes and we're in Play-all, advance to the next.
+function maybeAdvancePlayAll(objectId) {
+  if (!readPlayAll) return;
+  if (objectId && readActiveObjectId && objectId !== readActiveObjectId) return;
+  const next = readPlayAllIndex + 1;
+  if (next < readObjectOrder.length) playObjectAtIndex(next);
+  else stopPlayAll();
+}
+
+// Warm the cache for the object after the one now playing, so Play-all's next
+// hand-off is instant (report §7). At most one object ahead.
+function prefetchNextObject() {
+  const next = readObjectOrder[readPlayAllIndex + 1];
+  if (!next) return;
+  const cached = readAudioCache.get(next.id);
+  if (cached && cached.done) return;
+  postToFrame({ type: "lavish:read", action: "resolveText", objectId: next.id });
+}
+
+// The SDK resolved a prefetch object's text (no playback). Fetch its audio into the
+// cache in the background so the Play-all hand-off is a warm start.
+async function onReadObjectText(objectId, speechText, wordCount) {
+  if (!readPlayAll) return;
+  if (!speechText || !speechText.trim() || !wordCount) return;
+  if (speechText.length > readHardMaxChars) return; // don't prefetch oversized (sliced) objects
+  const signature = readSignatureFor(speechText);
+  const existing = readAudioCache.get(objectId);
+  if (existing && existing.done && existing.signature === signature) return;
+
+  if (readPrefetchAbort) readPrefetchAbort.abort();
+  const controller = new AbortController();
+  readPrefetchAbort = controller;
+  const entry = { signature, chunks: [], done: false };
+  rememberReadCache(objectId, entry);
+  try {
+    await streamOneElevenLabsRequest(speechText, controller.signal, (raw) => {
+      if (controller.signal.aborted) return;
+      entry.chunks.push({ audio_base64: raw.audio_base64, alignment: raw.alignment || raw.normalized_alignment });
+    });
+    if (!controller.signal.aborted) entry.done = true;
+  } catch {
+    readAudioCache.delete(objectId);
+  } finally {
+    if (readPrefetchAbort === controller) readPrefetchAbort = null;
   }
 }
 
@@ -935,13 +1209,13 @@ async function readElevenLabsStream(response, signal, onChunk) {
 }
 
 function initReadControls() {
-  if (!readToggle) return;
+  if (!playAllButton) return;
   const savedVoice = readLocalStorage(readVoiceStorageKey);
   if (savedVoice && readVoice) readVoice.value = savedVoice;
   if (getReadApiKey()) setReadStatus("Key saved.");
   updateReadUi("idle");
 
-  readToggle.onclick = toggleRead;
+  playAllButton.onclick = onPlayAllClick;
   readSettingsButton.onclick = () => toggleMenu(readSettingsButton, readMenu);
   readApiKeySave.onclick = () => {
     const value = readApiKey.value.trim();
@@ -968,12 +1242,35 @@ window.addEventListener("message", (event) => {
   if (msg.type === "lavish:queuePrompt") {
     enqueuePrompt(msg.prompt);
   }
+  if (msg.type === "lavish:readObjects") {
+    readObjectOrder = Array.isArray(msg.objects)
+      ? msg.objects
+          .filter((obj) => obj && obj.id)
+          .map((obj) => ({ id: String(obj.id), wordCount: Number(obj.wordCount) || 0 }))
+      : [];
+    if (readPlayAllPending && readObjectOrder.length) {
+      readPlayAllPending = false;
+      startPlayAll(0);
+    }
+  }
   if (msg.type === "lavish:readReady") {
-    onReadReady(String(msg.speechText || ""), Number(msg.wordCount) || 0);
+    onReadReady(String(msg.objectId || ""), String(msg.speechText || ""), Number(msg.wordCount) || 0);
+  }
+  if (msg.type === "lavish:readObjectText") {
+    onReadObjectText(String(msg.objectId || ""), String(msg.speechText || ""), Number(msg.wordCount) || 0);
+  }
+  if (msg.type === "lavish:readControl") {
+    if (msg.action === "pause") postToFrame({ type: "lavish:read", action: "pause" });
+    else if (msg.action === "play") {
+      // A hover play-button click starts a single object; it's not a Play-all run.
+      stopPlayAll();
+      playObject(String(msg.objectId || ""));
+    }
   }
   if (msg.type === "lavish:readState") {
     readState = String(msg.state || "idle");
     updateReadUi(readState, msg.error);
+    if (readState === "ended") maybeAdvancePlayAll(String(msg.objectId || ""));
   }
   if (msg.type === "lavish:snapshot") {
     const snapshotAction = snapshotRequests.shift() || "submit";
@@ -998,10 +1295,16 @@ window.addEventListener("message", (event) => {
 loadFrame();
 
 annotationSwitch.onclick = () => {
-  annotation = !annotation;
-  annotationSwitch.setAttribute("aria-pressed", String(annotation));
-  postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation });
+  if (ended) return;
+  setChromeMode(annotation ? "explore" : "annotate");
 };
+
+if (readModeSwitch) {
+  readModeSwitch.onclick = () => {
+    if (ended) return;
+    setChromeMode(readModeOn ? "explore" : "read");
+  };
+}
 
 sendButton.onclick = () => sendQueued(false);
 sendFromMenuButton.onclick = () => sendQueued(false);
@@ -1050,20 +1353,27 @@ document.addEventListener("keydown", (event) => {
   }
 });
 frame.addEventListener("load", () => {
-  postToFrame({ type: "lavish:setAnnotationMode", enabled: annotation && !ended });
+  postToFrame({ type: "lavish:setMode", mode: ended ? "explore" : currentChromeMode() });
   // Replay the pre-reload scroll position so hot reloads don't jump the artifact to the top.
   postToFrame({ type: "lavish:restoreScroll", x: lastScroll.x, y: lastScroll.y });
-  // A reloaded iframe is a fresh SDK with no audio loaded, so abort any in-flight
-  // stream (its chunks would post into the dead frame) and drop the cached audio
-  // identity; the next play re-tokenizes and re-streams.
+  // A reloaded iframe is a fresh SDK with no audio and a fresh object registry, so
+  // abort any in-flight stream/prefetch (their chunks would post into the dead frame)
+  // and drop the per-object caches; the next play re-tokenizes and re-streams.
   if (readFetchAbort) readFetchAbort.abort();
+  if (readPrefetchAbort) readPrefetchAbort.abort();
+  stopPlayAll();
+  readAudioCache.clear();
+  readObjectOrder = [];
+  readActiveObjectId = "";
   readStreamActive = false;
   readLoadedSignature = "";
-  readPendingPlay = false;
+  readPlayPendingId = "";
   if (readState !== "idle" && !ended) {
     readState = "idle";
     updateReadUi("idle");
   }
+  // If Read mode is on, ask the reloaded SDK to re-detect objects.
+  if (readModeOn && !ended) postToFrame({ type: "lavish:read", action: "listObjects" });
 });
 
 initializeLayoutGate();
