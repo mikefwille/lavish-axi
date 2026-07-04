@@ -123,11 +123,6 @@ export function createReaderObjectDetection() {
     return raw.split(/\s+/).filter(Boolean);
   }
 
-  function hasClassToken(el, token) {
-    if (el && el.classList && typeof el.classList.contains === "function") return el.classList.contains(token);
-    return classTokens(el).includes(token);
-  }
-
   function elementChildren(el) {
     return el && el.children ? Array.from(el.children) : [];
   }
@@ -159,7 +154,13 @@ export function createReaderObjectDetection() {
     if (editable != null && editable !== "false") return true;
     if (attr(el, "data-lavish-action") != null) return true;
     if (attr(el, "data-lavish-ui") != null) return true;
-    if (hasClassToken(el, "lavish-read-word")) return true;
+    // NOTE: `.lavish-read-word` spans are deliberately NOT excluded. They wrap the
+    // object's own real article text at runtime (once it has been played), so their
+    // text must keep counting toward the object's word total — otherwise a played
+    // object drops to 0 words and detection reshuffles it (and can shift the
+    // segmentation of objects after it) on the next re-scan, breaking downstream
+    // hover. Being inline, a word span is never itself a unit, so counting its text
+    // is the only effect. The DOM tokenizer skips them separately to avoid re-wrapping.
     if (attr(el, "aria-hidden") === "true") return true;
     if (attr(el, "hidden") != null) return true;
     const style = (styleOf && styleOf(el)) || {};

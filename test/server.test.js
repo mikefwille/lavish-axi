@@ -1158,6 +1158,20 @@ test("/chrome-client.js serves the extracted chrome client script", async () => 
   }
 });
 
+test("/sdk.js is served with no-store so a browser never runs a stale SDK", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
+  const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });
+  try {
+    const res = await fetch(`http://127.0.0.1:${server.port}/sdk.js?key=abc`);
+    await res.text();
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("cache-control") || "", /no-store/);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 test("/chrome.css serves the extracted chrome stylesheet", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), "lavish-serve-"));
   const server = await serve({ port: 0, stateFile: path.join(dir, "state.json"), version: "9.9.9-test" });

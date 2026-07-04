@@ -485,6 +485,9 @@ export async function serve({
   });
 
   app.get("/sdk.js", (req, res) => {
+    // The SDK is generated per server version; never let a browser serve a stale
+    // cached copy (it silently breaks after an upgrade or hot reload).
+    res.setHeader("cache-control", "no-store");
     res.type("application/javascript").send(createSdkJs(String(req.query.key || "")));
   });
 

@@ -188,6 +188,47 @@ test("data-lavish-ui and svg subtrees are excluded from detection", () => {
   assert.deepEqual(objects[0].roots, [p]);
 });
 
+test("an object stays detected after its text is wrapped in .lavish-read-word spans", () => {
+  // Playing an object tokenizes its text into runtime .lavish-read-word spans. That
+  // wrapping must be transparent to detection: the object keeps its word count and
+  // identity so a re-scan produces the SAME object set (never dropping the played
+  // object or reshuffling the objects after it, which would break downstream hover).
+  const before = el("section", {}, [el("h2", { text: words(3) }), el("p", { text: words(30) })]);
+  const objsBefore = collectReaderObjects(before, styleOf);
+
+  const wrap = (n) => Array.from({ length: n }, () => el("span", { class: "lavish-read-word", text: "word" }));
+  const after = el("section", {}, [el("h2", {}, wrap(3)), el("p", {}, wrap(30))]);
+  const objsAfter = collectReaderObjects(after, styleOf);
+
+  assert.equal(objsAfter.length, objsBefore.length, "same number of objects after tokenization");
+  assert.equal(objsAfter[0].words, objsBefore[0].words, "word count preserved through wrapping");
+  assert.ok(objsAfter[0].words > 0);
+});
+
+test("downstream objects survive when an upstream object is tokenized", () => {
+  const plainDoc = () =>
+    el("div", {}, [
+      el("p", { text: words(30) }), // upstream object
+      el("div", { class: "card", style: { ...BOX } }, [el("p", { text: words(20) })]), // downstream card
+      el("ul", {}, [el("li", { text: words(10) }), el("li", { text: words(10) })]), // downstream list
+    ]);
+  const objsBefore = collectReaderObjects(plainDoc(), styleOf);
+
+  // Simulate the upstream <p> having been played (its words wrapped in spans).
+  const tokenized = el("div", {}, [
+    el(
+      "p",
+      {},
+      Array.from({ length: 30 }, () => el("span", { class: "lavish-read-word", text: "word" })),
+    ),
+    el("div", { class: "card", style: { ...BOX } }, [el("p", { text: words(20) })]),
+    el("ul", {}, [el("li", { text: words(10) }), el("li", { text: words(10) })]),
+  ]);
+  const objsAfter = collectReaderObjects(tokenized, styleOf);
+
+  assert.equal(objsAfter.length, objsBefore.length, "downstream card + list still detected after upstream play");
+});
+
 test("classifyBlock: interactive controls and hidden nodes are SKIP", () => {
   assert.equal(classifyBlock(el("button", { text: "Go" }), styleOf), "SKIP");
   assert.equal(classifyBlock(el("div", { text: words(10), attrs: { "aria-hidden": "true" } }), styleOf), "SKIP");
